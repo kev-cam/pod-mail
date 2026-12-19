@@ -2,6 +2,11 @@
 # Start Dovecot in the foreground. Configuration that belongs to the site
 # (users, global Sieve) is mounted at /etc/mailhub.
 set -eu
+# Sidecar mode: two-way sync of the local users with peers (see peers.toml).
+if [ "${1:-}" = peersync ]; then
+  shift
+  exec /usr/local/bin/mailhub-peersync "$@"
+fi
 mkdir -p /srv/mail /etc/mailhub/sieve /run/dovecot
 chown vmail:vmail /srv/mail
 [ -f /etc/mailhub/users ] || { echo "mailhub-store: /etc/mailhub/users missing" >&2; exit 1; }
@@ -18,6 +23,22 @@ if [ -d /etc/mailhub/sieve/users ]; then
     ln -sf sieve/main.sieve "/srv/mail/$u/.dovecot.sieve"
     chown -R vmail:vmail "/srv/mail/$u"
   done
+fi
+# Accept syncs from peers only when a doveadm password is provided
+# (podman secret mailhub-doveadm). Dovecot reads the password from the file.
+DOVEADM_SECRET=${MAILHUB_DOVEADM_SECRET:-/run/secrets/mailhub-doveadm}
+mkdir -p /run/mailhub
+if [ -s "$DOVEADM_SECRET" ]; then
+  cat > /run/mailhub/doveadm.conf <<EOF
+doveadm_password = <$DOVEADM_SECRET
+service doveadm {
+  inet_listener doveadm {
+    port = 12345
+  }
+}
+EOF
+else
+  rm -f /run/mailhub/doveadm.conf
 fi
 doveconf -n >/dev/null
 exec dovecot -F

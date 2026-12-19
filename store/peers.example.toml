@@ -1,0 +1,26 @@
+# mailhub peer sync (mounted as /etc/mailhub/peers.toml; read by the
+# "peersync" sidecar: same image as the store, --user 5000, same mail volume).
+
+watch_seconds = 2          # how often local Maildirs are checked for changes
+interval_seconds = 60      # every user is synced with every peer this often;
+                           # this is how changes made on a peer arrive
+sync_timeout_seconds = 600
+
+# Another hub: same user names on both sides. Its store runs with the
+# mailhub-doveadm secret, which turns on its doveadm listener (12345).
+[[peer]]
+name = "hub2"
+host = "hub2.lan"
+port = 12345
+tls = "none"               # none | tls (tls needs a certificate on the peer)
+password_file = "/run/secrets/hub2-doveadm"
+users = "same"
+
+# An existing Dovecot server (2.3 or 2.4) whose logins differ from hub users.
+# Only the users listed are synced with it. The peer login is not a login on
+# the hub.
+[[peer]]
+name = "oldserver"
+host = "192.0.2.10"
+password_file = "/run/secrets/oldserver-doveadm"
+users = { kc = "kevin" }

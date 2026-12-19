@@ -1,0 +1,9 @@
+# Test stand-in for an existing Dovecot 2.3 server (like nas3): Linux system
+# users, Maildir with the default '.' separator, doveadm listening on 12345.
+# The doveadm password is passed in DOVEADM_PW at run time (test only).
+FROM docker.io/library/ubuntu:24.04
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends dovecot-imapd \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd -m -s /bin/bash kev
+COPY dovecot.conf /etc/dovecot/dovecot.conf
+CMD ["sh", "-c", "sed -i \"s/__DOVEADM_PW__/$DOVEADM_PW/\" /etc/dovecot/dovecot.conf && exec dovecot -F"]

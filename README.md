@@ -10,6 +10,7 @@ SimGuru email agent and for other mail-driven tools.
 | Step | What | State |
 |---|---|---|
 | 1 | Store (Dovecot 2.4 + Sieve), push fetcher, test harness | **done** |
+| 1b | Peer sync: several hubs, and an existing Dovecot server, kept identical | **done** |
 | 2 | Outgoing through the Comcast relay with DKIM; optional SMTP/SMTPS intake; DNS tools | next |
 | 3 | Webmail (Roundcube), Thunderbird over Xpra, HTTPS front door | |
 | 4 | Attachments split out, served over HTTPS by message id | |
@@ -33,6 +34,12 @@ SimGuru email agent and for other mail-driven tools.
 IMAP is plain text for now and must stay on the private network; TLS comes
 with the front door in step 3.
 
+Mail users are not Linux users. Names and password hashes live only in the
+`users` file; every Maildir is owned by one service account (vmail, uid 5000)
+inside the container. A mail login never opens a shell, and changing one
+changes no system password. `/etc/mailhub` must be readable by Dovecot's
+auth process (directory 0755; the users file 0644, or 0640 with group dovecot, gid 102 in this image).
+
 **fetcher/**: Python 3.14, standard library only. One thread per account and
 folder: import what is new, then wait with IMAP IDLE (push) or poll. Each
 message goes over LMTP to a store user chosen by the account (`deliver =
@@ -54,6 +61,46 @@ existing mail too), `idle`, `poll_seconds`.
 Known limit: if the store refuses a message (for example an unknown user),
 that folder retries it and stops advancing until it is fixed; nothing is lost.
 
+**Peer sync** (`store/mailhub_peersync.py`, the `peersync` mode of the store
+image): keeps every local user identical with the same mailbox on one or
+more peers: other hubs, or an existing Dovecot 2.3/2.4 server that is being
+retired. It is two-way (mail, flags, folders, moves, deletes) and uses
+Dovecot's dsync over the doveadm protocol (TCP 12345). Dovecot 2.4 no longer
+has its replicator service, so the sidecar decides when to sync: when a
+user's Maildir changes here (checked every `watch_seconds`), and for every
+user every `interval_seconds` (how changes made on a peer arrive). The first
+sync of a user with a peer is a full one so that mailboxes existing on both
+sides are merged; a marker `.peersync-<peer>` in the user's home records it.
+A peer that is down is retried with backoff and does not hold up the others.
+See `store/peers.example.toml`.
+
+    # a store that accepts syncs: mount its doveadm password as a secret
+    podman run -d --name store ... --secret hub-doveadm,target=mailhub-doveadm,mode=0400 \
+        localhost/mailhub-store
+    # the sidecar: same image and mail volume, as vmail
+    podman run -d --name peersync --user 5000 -v <mail volume>:/srv/mail \
+        -v <site dir>:/etc/mailhub:ro --secret oldserver-doveadm,uid=5000,mode=0400 \
+        localhost/mailhub-store peersync
+
+Peer logins may differ from hub users (`users = { kc = "kevin" }`): the hub
+runs the sync as the peer's login against the local user's Maildir without
+looking that name up, so the mapping creates no login on the hub.
+
+An existing Dovecot server joins as a peer with its doveadm listener and a
+password (2.3 syntax):
+
+    doveadm_password = <long random secret>
+    service doveadm {
+      inet_listener {
+        port = 12345
+      }
+    }
+
+The doveadm password gives full access to every mailbox on that server, and
+the protocol is plain text unless `tls = "tls"` is used. Keep port 12345 to
+the LAN (block it at the edge, IPv6 included); between sites use TLS or a
+tunnel.
+
 ## Test
 
     bash test/run-step1.sh        # KEEP=1 leaves the test containers running
@@ -63,6 +110,16 @@ fetcher on a private Podman network, and checks: first-run import, push
 delivery, routing, Sieve filing, duplicate suppression, headers, events,
 the outside copy left unread, restart without re-delivery, and IMAP on
 127.0.0.1:10143.
+
+    bash test/run-peers.sh        # peer sync
+
+Two hubs, each with a peersync sidecar, and `test/nas3sim` (Dovecot 2.3,
+system user `kev` mapped to the hubs' `kc`). Checks: the first sync merges
+mailboxes that exist on both sides, delivery and read marks spread to every
+peer, changes made on the 2.3 server arrive with the timer, deletes spread,
+unmapped users stay off that server, the peer login is no hub user, the hubs
+carry on while a peer is down and it catches up afterwards, a restart does
+not repeat the full sync, and all three end identical.
 
 ## Licence
 
