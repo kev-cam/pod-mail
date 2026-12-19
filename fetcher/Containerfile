@@ -1,0 +1,8 @@
+# mailhub fetcher: IMAP (push via IDLE) -> LMTP into the mailhub store.
+FROM docker.io/library/python:3.14-slim
+RUN useradd -u 5001 -m -d /state fetcher
+COPY mailhub_fetch.py /usr/local/bin/mailhub-fetch
+RUN chmod 755 /usr/local/bin/mailhub-fetch
+USER fetcher
+VOLUME ["/state"]
+ENTRYPOINT ["/usr/local/bin/mailhub-fetch"]

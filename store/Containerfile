@@ -1,0 +1,15 @@
+# mailhub store: Dovecot 2.4 (IMAP, LMTP, ManageSieve) with Pigeonhole Sieve.
+# One Maildir per user under /srv/mail/<user>/Maildir.
+FROM docker.io/library/debian:trixie-slim
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      dovecot-imapd dovecot-lmtpd dovecot-sieve dovecot-managesieved ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd -g 5000 vmail \
+ && useradd -u 5000 -g vmail -d /srv/mail -s /usr/sbin/nologin vmail
+COPY dovecot.conf /etc/dovecot/dovecot.conf
+COPY entrypoint.sh /usr/local/bin/mailhub-store
+RUN chmod 755 /usr/local/bin/mailhub-store
+EXPOSE 24 143 4190
+VOLUME ["/srv/mail"]
+ENTRYPOINT ["/usr/local/bin/mailhub-store"]

@@ -1,0 +1,38 @@
+# mailhub fetcher configuration (mounted as /etc/mailhub/fetch.toml).
+
+dedupe = true            # same Message-ID to the same user is delivered once
+
+[store]
+lmtp_host = "store"
+lmtp_port = 24
+
+[state]
+path = "/state/fetch.sqlite"
+
+[events]
+log = "/state/events.jsonl"
+webhooks = []            # e.g. ["http://agent:8080/new-mail"]
+command = ""             # program fed each event as JSON on stdin
+
+# Catch-all / alias funnel: the first rule matching any recipient address
+# (Delivered-To, X-Original-To, Envelope-To, To, Cc, ...) picks the user.
+[routes]
+default = "kc"
+
+[[routes.rule]]
+match = "*@example.com"
+user = "kc"
+
+# One block per outside mailbox.
+[[account]]
+name = "gmail-main"
+host = "imap.gmail.com"
+tls = "ssl"              # ssl | starttls | none
+username = "someone@gmail.com"
+password_file = "/run/secrets/gmail-main"
+folders = ["INBOX"]
+deliver = "kc"           # a store user, or "route" to use [routes]
+after = "keep"           # keep | delete (remove from the outside server once delivered)
+initial = "new"          # first run: "new" = only mail arriving from now, "all" = import existing mail
+idle = true              # push; falls back to polling every poll_seconds
+poll_seconds = 300
