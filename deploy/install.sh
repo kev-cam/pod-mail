@@ -18,6 +18,10 @@
 #   admin.toml   admins = ["name", ...]: mail users who may use the admin UI
 #   fetch.toml   optional, fetcher settings and hand-written accounts
 #   accounts.d/  outside accounts added in the admin UI
+#   desktop-keys/ ssh keys that may open the Thunderbird desktop: managed in
+#                the admin UI; each run copies in your own public keys
+#                (~/.ssh/*.pub and the plain lines of ~/.ssh/authorized_keys),
+#                except keys removed in the UI
 #   peers.toml   optional, peers to sync with (see store/peers.example.toml)
 #   sieve/       optional, Sieve scripts
 # Passwords named in peers.toml/fetch.toml as /run/secrets/<name> are Podman
@@ -32,14 +36,14 @@
 #                          127.0.0.1:10180; empty: no admin UI)
 #   MAILHUB_DESKTOP_PUBLISH  where the Thunderbird desktop's ssh is published
 #                          (default 127.0.0.1:2222; empty: no desktop)
-#   MAILHUB_AUTHORIZED_KEYS  the keys that may use it, mounted read-only
-#                          (default ~/.ssh/authorized_keys; missing: no desktop)
+#   MAILHUB_LOCAL_KEYS     files to copy desktop keys from (default
+#                          ~/.ssh/*.pub ~/.ssh/authorized_keys; "none": none)
 #   MAILHUB_NAME           prefix for units, containers and volumes (default mailhub)
 #
 # For the services to run without a login session: loginctl enable-linger.
 set -eu
 HERE=$(cd "$(dirname "$0")/.." && pwd)
-usage() { sed -n '2,39p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,43p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 [ $# -ge 1 ] || usage
 case "$1" in -*) usage;; esac
 mkdir -p "$1"
@@ -60,7 +64,6 @@ IMG=localhost/mailhub-store:latest
 FIMG=localhost/mailhub-fetch:latest
 DIMG=localhost/mailhub-desktop:latest
 DESKTOP=${MAILHUB_DESKTOP_PUBLISH-127.0.0.1:2222}
-KEYS=${MAILHUB_AUTHORIZED_KEYS:-$HOME/.ssh/authorized_keys}
 Q=${XDG_CONFIG_HOME:-$HOME/.config}/containers/systemd
 die() { echo "install: $*" >&2; exit 1; }
 
@@ -204,6 +207,7 @@ Network=$N.network
 Volume=$SITE:/etc/mailhub:z
 Volume=$N-secrets.volume:/var/lib/mailhub/secrets
 PublishPort=$ADMIN:8080
+Environment=MAILHUB_DESKTOP=$DESKTOP
 Exec=admin
 
 [Service]
@@ -217,12 +221,14 @@ else
   rm -f "$Q/$N-admin.container"
 fi
 
-if [ -n "$DESKTOP" ] && [ ! -f "$KEYS" ]; then
-  echo "install: no $KEYS: the Thunderbird desktop is left out (set MAILHUB_AUTHORIZED_KEYS, or MAILHUB_DESKTOP_PUBLISH= to silence this)" >&2
-  DESKTOP=
-fi
 if [ -n "$DESKTOP" ]; then
-  KEYS=$(cd "$(dirname "$KEYS")" && pwd)/$(basename "$KEYS")
+  case "${MAILHUB_LOCAL_KEYS-}" in
+    none) sh "$HERE/deploy/desktop-keys.sh" "$SITE/desktop-keys" /dev/null;;
+    "")   sh "$HERE/deploy/desktop-keys.sh" "$SITE/desktop-keys";;
+    *)    sh "$HERE/deploy/desktop-keys.sh" "$SITE/desktop-keys" $MAILHUB_LOCAL_KEYS;;
+  esac
+  grep -q '^[a-z]' "$SITE/desktop-keys/authorized_keys" \
+    || echo "install: no desktop keys yet: add one under Desktop keys in the admin UI" >&2
   echo "== build $DIMG (Thunderbird + Xpra; the first build takes a while)"
   podman build -q -t $DIMG "$HERE/desktop" >/dev/null
   for v in desktop-home desktop-hostkeys; do
@@ -232,11 +238,10 @@ if [ -n "$DESKTOP" ]; then
 VolumeName=$N-$v
 EOF
   done
-  # The keys file is mounted as it is (no relabelling: it is the host's own).
-  # Appending or deleting lines in place takes effect at once; an editor that
-  # replaces the file needs a restart of $N-desktop.
+  # The key directory is mounted (not the file), so the admin UI's
+  # replace-by-rename is seen at the next sign-in.
   cat > "$Q/$N-desktop.container" <<EOF
-# pod-mail desktop: Thunderbird in Xpra, over ssh with the keys in $KEYS (written by deploy/install.sh)
+# pod-mail desktop: Thunderbird in Xpra, over ssh with the keys in $SITE/desktop-keys (written by deploy/install.sh)
 [Unit]
 Description=pod-mail Thunderbird desktop ($N)
 Requires=$N-store.service
@@ -246,7 +251,7 @@ After=$N-store.service
 Image=$DIMG
 ContainerName=$N-desktop
 Network=$N.network
-Volume=$KEYS:/etc/mailhub-ssh/authorized_keys:ro
+Volume=$SITE/desktop-keys:/etc/mailhub-ssh:ro,z
 Volume=$N-desktop-home.volume:/home/tb
 Volume=$N-desktop-hostkeys.volume:/etc/ssh/keys
 PublishPort=$DESKTOP:22
@@ -343,7 +348,7 @@ if [ -n "$ADMIN" ]; then
     echo "   no admins yet: run again with --admin NAME"
 fi
 if [ -n "$DESKTOP" ]; then
-  echo "== Thunderbird: xpra attach ssh://tb@${DESKTOP%:*}:${DESKTOP##*:}/   (keys: $KEYS)"
+  echo "== Thunderbird: xpra attach ssh://tb@${DESKTOP%:*}:${DESKTOP##*:}/   (keys: Desktop keys in the admin UI)"
   echo "   from another machine: xpra attach ssh://tb@${DESKTOP%:*}:${DESKTOP##*:}/ --ssh=\"ssh -J $ME@$(hostname)\""
   echo "   in Thunderbird the hub is IMAP server 'store', port 143, no encryption, your mail login"
 fi

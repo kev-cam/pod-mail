@@ -23,3 +23,7 @@ PrintMotd no
 LoginGraceTime 30
 MaxAuthTries 4
 Subsystem sftp internal-sftp
+# Behind rootless Podman's port forwarding every client arrives from the same
+# address, so per-source penalties (OpenSSH 9.8+) would let one client's
+# failed attempts lock everyone out. Sign-in is by key only.
+PerSourcePenalties no

@@ -114,8 +114,9 @@ the LAN (block it at the edge, IPv6 included); between sites use TLS or a
 tunnel.
 
 **Admin** (`store/mailhub_admin.py`, the `admin` mode of the store image): a
-web interface to add and delete mail users, set their passwords, and add,
-edit, test, switch off and delete outside IMAP accounts. It needs the site
+web interface to add and delete mail users, set their passwords, add,
+edit, test, switch off and delete outside IMAP accounts, and manage the ssh
+keys that may open the Thunderbird desktop. It needs the site
 directory read-write and a secrets volume that the fetcher mounts read-only.
 
 - Users go into the `users` file with a SHA512-CRYPT hash; a new user can
@@ -143,11 +144,20 @@ from anywhere with an Xpra client over ssh:
     xpra attach ssh://tb@127.0.0.1:2222/ --ssh="ssh -J dkc@host"        # from elsewhere
 
 - The only login is `tb`, by ssh key only (no passwords, no root, no
-  forwarding). The keys are the host user's own `~/.ssh/authorized_keys`,
-  mounted read-only and read at every login, so the people who can ssh to
-  the host as that user are the ones who get Thunderbird. Adding or deleting
-  lines in place (`ssh-copy-id`, `>>`) takes effect at once; an editor that
-  replaces the file needs `systemctl --user restart mailhub-desktop`.
+  forwarding). The keys are the hub's own list,
+  `SITE/desktop-keys/authorized_keys`, managed under *Desktop keys* in the
+  admin interface (which shows SHA256 fingerprints and refuses private keys,
+  keys with options and RSA under 2048 bits). The directory is mounted
+  read-only and read at every login, so a change applies at the next
+  sign-in. A key there does not open the host's own sshd.
+- `deploy/install.sh` copies in the host user's public keys each run
+  (`~/.ssh/*.pub` and the plain lines of `~/.ssh/authorized_keys`; a line
+  with options is skipped; `MAILHUB_LOCAL_KEYS` names other files, or
+  `none`). A key removed in the admin interface is listed in
+  `desktop-keys/removed` and not copied in again.
+- sshd's per-source penalties are off: behind rootless Podman's port
+  forwarding every client has the same address, so one client's failures
+  would lock everyone out.
 - ssh is published on 127.0.0.1:2222 (`MAILHUB_DESKTOP_PUBLISH`); from
   another machine go through the host's own sshd with `-J`, as above.
 - Thunderbird is started again when it is closed. Its profile and the ssh
@@ -176,8 +186,8 @@ when SITE_DIR has a `peers.toml`. A missing `users` file, `accounts.d/` and
 never reads a secret. IMAP is published on 127.0.0.1:10143
 (`MAILHUB_IMAP_PUBLISH`), the admin interface on 127.0.0.1:10180
 (`MAILHUB_ADMIN_PUBLISH`; empty for none), and `mailhub-desktop` on
-127.0.0.1:2222 when `~/.ssh/authorized_keys` exists (`MAILHUB_DESKTOP_PUBLISH`,
-`MAILHUB_AUTHORIZED_KEYS`). Stop everything with
+127.0.0.1:2222 (`MAILHUB_DESKTOP_PUBLISH`; empty for none), with your own
+public keys copied into its key list (`MAILHUB_LOCAL_KEYS`). Stop everything with
 `systemctl --user stop mailhub-desktop mailhub-admin mailhub-fetch mailhub-peersync mailhub-store`.
 
 ## Test
@@ -215,15 +225,19 @@ CSRF, cross-site), adding a user and its immediate IMAP login, invalid names
 and short passwords refused, password change, *Test sign-in*, adding an
 account and the fetcher picking it up (waiting mail and push), the password
 file's mode and owner, switching an account off, the delete guards, deleting
-an account and a user, the command-line `passwd`, and no password in any
+an account and a user, the command-line `passwd`, desktop keys (fingerprints
+as ssh-keygen gives them, duplicates, private keys, options, short RSA and
+bad data refused, comments escaped, removal remembered), and no password in any
 log or site file.
 
     bash test/run-desktop.sh      # Thunderbird over Xpra/ssh
 
-A store, the desktop with a mounted authorized_keys, and an Xpra client in
-a third container. Checks: key login and Thunderbird running in the session;
-other keys, root and passwords refused; a key appended or removed on the
-host takes effect at once; forwarding refused; the store reachable; a real
+A store, the desktop with a mounted desktop-keys directory, and an Xpra
+client in a third container. Checks: `deploy/desktop-keys.sh` copying a key
+once, skipping keys with options and removed keys; key login and
+Thunderbird running in the session; other keys, root and passwords refused;
+a key added or removed (file replaced, as the admin UI does) takes effect at
+once; forwarding refused; the store reachable; a real
 Xpra client attaching over ssh and being shown Thunderbird's window;
 Thunderbird restarting after it is closed; host key and profile kept across
 a restart.

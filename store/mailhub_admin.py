@@ -11,6 +11,11 @@ read-write at /etc/mailhub. It edits:
   /var/lib/mailhub/secrets/<acct> the accounts' passwords (mode 0400, owned
                                   by the fetcher's uid), a volume shared with
                                   the fetcher read-only
+  /etc/mailhub/desktop-keys/      ssh keys for the Thunderbird desktop:
+                                  authorized_keys (mounted read-only into
+                                  the desktop container), and removed (keys
+                                  taken out here, which deploy/install.sh
+                                  then does not copy in again)
 
 Sign-in is with a mail user's own password (checked by IMAP LOGIN against
 the store); only the users listed in /etc/mailhub/admin.toml (`admins =
@@ -25,8 +30,10 @@ and reach it through ssh -L or, later, the HTTPS front door.
 Copyright (c) 2026 D. Kevin Cameron. Licensed under GPLv3; see LICENSE.
 """
 import argparse
+import base64
 import fcntl
 import getpass
+import hashlib
 import html
 import http.server
 import imaplib
@@ -51,6 +58,11 @@ USER_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 ACCT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 HOST_RE = re.compile(r"^[A-Za-z0-9.:_\[\]-]{1,253}$")
 MIN_PASSWORD = 10
+MIN_RSA_BITS = 2048
+KEY_TYPES = ("ssh-ed25519", "ssh-rsa", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384",
+             "ecdsa-sha2-nistp521", "sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com")
+KEYS_HEADER = ("# ssh keys for the pod-mail Thunderbird desktop (user tb). Managed by the\n"
+               "# admin UI (Desktop keys) and deploy/install.sh, which copies in local keys.\n")
 SESSION_SECONDS = 8 * 3600
 
 
@@ -65,6 +77,9 @@ class Site:
         self.accounts_dir = os.path.join(root, "accounts.d")
         self.secrets = secrets_dir
         self.lockfile = os.path.join(root, ".admin.lock")
+        self.keys_dir = os.path.join(root, "desktop-keys")
+        self.keys_path = os.path.join(self.keys_dir, "authorized_keys")
+        self.removed_path = os.path.join(self.keys_dir, "removed")
 
     # --- locking: one writer at a time (several requests, or the CLI)
     def lock(self):
@@ -198,6 +213,112 @@ class Site:
             except FileNotFoundError:
                 pass
 
+    # --- desktop keys
+    @staticmethod
+    def _lines(path):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                return f.read().splitlines()
+        except FileNotFoundError:
+            return []
+
+    def desktop_keys(self):
+        """[(type, blob, comment)] in file order; lines that do not parse are skipped."""
+        out = []
+        for ln in self._lines(self.keys_path):
+            if ln.strip() and not ln.lstrip().startswith("#"):
+                try:
+                    out.append(parse_key(ln))
+                except ValueError:
+                    pass
+        return out
+
+    def _write_keys(self, keys, removed):
+        os.makedirs(self.keys_dir, mode=0o755, exist_ok=True)
+        body = KEYS_HEADER + "".join(f"{t} {b} {c}".rstrip() + "\n" for t, b, c in keys)
+        self.write_atomic(self.keys_path, body)
+        self.write_atomic(self.removed_path, "".join(b + "\n" for b in sorted(removed)))
+
+    def add_keys(self, text):
+        """Add the keys in text (one per line). Returns ([added], [already there]);
+        raises ValueError naming the first bad line, adding nothing."""
+        new = []
+        for n, ln in enumerate(text.splitlines(), 1):
+            if ln.strip() and not ln.lstrip().startswith("#"):
+                try:
+                    new.append(parse_key(ln))
+                except ValueError as e:
+                    raise ValueError(f"line {n}: {e}") from None
+        if not new:
+            raise ValueError("paste one or more public keys (the contents of a .pub file)")
+        with self.lock():
+            keys = self.desktop_keys()
+            removed = {b.strip() for b in self._lines(self.removed_path) if b.strip()}
+            have = {b for _, b, _ in keys}
+            added, dupes = [], []
+            for k in new:
+                (dupes if k[1] in have else added).append(k)
+                if k[1] not in have:
+                    keys.append(k)
+                    have.add(k[1])
+                removed.discard(k[1])
+            self._write_keys(keys, removed)
+        return added, dupes
+
+    def delete_key(self, fp):
+        with self.lock():
+            keys = self.desktop_keys()
+            gone = [k for k in keys if fingerprint(k[1]) == fp]
+            if not gone:
+                raise ValueError("no such key")
+            removed = {b.strip() for b in self._lines(self.removed_path) if b.strip()}
+            removed.update(k[1] for k in gone)
+            self._write_keys([k for k in keys if k not in gone], removed)
+        return gone[0]
+
+
+# ---------------------------------------------------------------- ssh keys
+
+def parse_key(line):
+    """One public key line, 'type base64 [comment]' -> (type, base64, comment).
+    Key options (from=, command=...) are refused: a desktop key is a plain key."""
+    s = line.strip()
+    if "PRIVATE KEY" in s:
+        raise ValueError("that is a private key: paste the .pub file instead, and keep the private key to yourself")
+    parts = s.split(None, 2)
+    if len(parts) < 2 or parts[0] not in KEY_TYPES:
+        raise ValueError("not a public key: expected 'ssh-ed25519 AAAA... comment' (no options in front)")
+    kt, b64 = parts[0], parts[1]
+    try:
+        raw = base64.b64decode(b64, validate=True)
+    except ValueError:
+        raise ValueError("the key data is not valid base64") from None
+
+    def field(off):
+        if off + 4 > len(raw):
+            raise ValueError("the key data is cut short")
+        n = int.from_bytes(raw[off:off + 4], "big")
+        if off + 4 + n > len(raw):
+            raise ValueError("the key data is cut short")
+        return raw[off + 4:off + 4 + n], off + 4 + n
+
+    name, off = field(0)
+    if name.decode("ascii", "replace") != kt:
+        raise ValueError(f"the key data is not a {kt} key")
+    if kt == "ssh-rsa":
+        _, off = field(off)           # e
+        n, off = field(off)
+        bits = int.from_bytes(n, "big").bit_length()
+        if bits < MIN_RSA_BITS:
+            raise ValueError(f"RSA key of {bits} bits: at least {MIN_RSA_BITS} needed (ed25519 is better)")
+    comment = "".join(ch for ch in (parts[2] if len(parts) > 2 else "") if ch.isprintable()).strip()[:200]
+    return kt, b64, comment
+
+
+def fingerprint(b64):
+    digest = hashlib.sha256(base64.b64decode(b64)).digest()
+    return "SHA256:" + base64.b64encode(digest).decode().rstrip("=")
+
 
 def toml_value(v):
     if isinstance(v, bool):
@@ -276,6 +397,7 @@ th{background:#eef1f5;font-weight:600}
 fieldset{background:#fff;border:1px solid #d9dde3;border-radius:6px;padding:1em}
 label{display:block;margin:.35em 0} label span{display:inline-block;width:11em}
 input[type=text],input[type=password],input[type=number],select{padding:.3em;width:18em}
+textarea{width:100%;box-sizing:border-box;font-family:monospace;padding:.3em}
 button{padding:.35em .9em;cursor:pointer} .inline{display:inline}
 .msg{padding:.6em .9em;border-radius:5px;margin:.8em 0} .ok{background:#e3f6e8} .err{background:#fde7e7}
 .muted{color:#6b7280;font-size:.9em} code{background:#eef1f5;padding:0 .25em}
@@ -383,7 +505,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         nav = ""
         if sess:
             nav = "".join(f'<a href="{h}"{" class=on" if active == h else ""}>{t}</a>'
-                          for h, t in (("/users", "Users"), ("/accounts", "Accounts")))
+                          for h, t in (("/users", "Users"), ("/accounts", "Accounts"), ("/keys", "Desktop keys")))
             nav += (f'<form method=post action="/logout" class=inline>'
                     f'<input type=hidden name=csrf value="{esc(sess["csrf"])}">'
                     f'<span class=muted>{esc(sess["user"])}</span> <button>Sign out</button></form>')
@@ -431,6 +553,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.accounts_page(sess)
         if path == "/accounts/edit":
             return self.account_page(sess, self.query().get("name"))
+        if path == "/keys":
+            return self.keys_page(sess)
         self.send(404, "not found", "text/plain")
 
     def do_POST(self):
@@ -456,7 +580,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                   "/users/passwd": lambda: self.user_passwd(f),
                   "/users/delete": lambda: self.user_delete(f, sess),
                   "/accounts/save": lambda: self.account_save(f, sess),
-                  "/accounts/delete": lambda: self.account_delete(f)}
+                  "/accounts/delete": lambda: self.account_delete(f),
+                  "/keys/add": lambda: self.key_add(f),
+                  "/keys/delete": lambda: self.key_delete(f)}
         if path not in routes:
             return self.send(404, "not found", "text/plain")
         return routes[path]()
@@ -753,6 +879,54 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.flash("/accounts", "err", str(e))
         log.info("account %s deleted", name)
         self.flash("/accounts", "ok", f"Deleted {name}.")
+
+    # --- desktop keys
+    def keys_page(self, sess):
+        csrf = esc(sess["csrf"])
+        rows = ""
+        for kt, b64, comment in self.app.site.desktop_keys():
+            fp = fingerprint(b64)
+            rows += f"""<tr><td><code>{esc(fp)}</code></td><td>{esc(kt)}</td><td>{esc(comment) or '<span class=muted>none</span>'}</td><td>
+<form method=post action="/keys/delete" class=inline><input type=hidden name=csrf value="{csrf}">
+<input type=hidden name=fp value="{esc(fp)}"> <label class=inline><input type=checkbox name=confirm value=yes> sure</label>
+<button>Remove</button></form></td></tr>"""
+        addr = os.environ.get("MAILHUB_DESKTOP", "")
+        attach = (f"<p>To connect: <code>xpra attach ssh://tb@{esc(addr.rpartition(':')[0])}:{esc(addr.rpartition(':')[2])}/</code>"
+                  " on the hub's host, or add <code>--ssh=\"ssh -J you@host\"</code> from elsewhere.</p>") if addr else ""
+        body = f"""<h1>Desktop keys</h1>
+<p>These ssh keys may open the Thunderbird desktop (Xpra over ssh, as user <code>tb</code>). A change applies to the
+next sign-in; no restart. They are the desktop's own list: adding a key here does not let it into the host.</p>
+<p class=muted>Whoever holds one of these keys sees Thunderbird, and the mail accounts set up in it.
+<code>deploy/install.sh</code> copies in the host user's own public keys each time it runs, except those removed here.</p>
+{attach}
+<table><tr><th>Fingerprint</th><th>Type</th><th>Comment</th><th></th></tr>{rows or '<tr><td colspan=4>No keys: nobody can open the desktop.</td></tr>'}</table>
+<h2>Add keys</h2><form method=post action="/keys/add"><fieldset><input type=hidden name=csrf value="{csrf}">
+<label><span>Public keys</span><textarea name=keys rows=4 cols=80 placeholder="ssh-ed25519 AAAA... you@laptop" required></textarea></label>
+<p class=muted>One per line: the contents of <code>~/.ssh/id_ed25519.pub</code> or similar. Never the private key.</p>
+<button>Add</button></fieldset></form>"""
+        self.page("Desktop keys", body, sess, "/keys", self.msg_from_query())
+
+    def key_add(self, f):
+        try:
+            added, dupes = self.app.site.add_keys(f.get("keys", ""))
+        except (ValueError, OSError) as e:
+            return self.flash("/keys", "err", str(e))
+        for kt, b64, comment in added:
+            log.info("desktop key added: %s %s", fingerprint(b64), comment)
+        text = f"Added {len(added)} key{'s' * (len(added) != 1)}."
+        if dupes:
+            text += f" {len(dupes)} already there."
+        self.flash("/keys", "ok", text)
+
+    def key_delete(self, f):
+        try:
+            if f.get("confirm") != "yes":
+                raise ValueError("tick 'sure' to remove a key")
+            kt, b64, comment = self.app.site.delete_key(f.get("fp", ""))
+        except (ValueError, OSError) as e:
+            return self.flash("/keys", "err", str(e))
+        log.info("desktop key removed: %s %s", fingerprint(b64), comment)
+        self.flash("/keys", "ok", f"Removed {fingerprint(b64)}{' (' + comment + ')' if comment else ''}.")
 
 
 # ---------------------------------------------------------------- main

@@ -1,6 +1,6 @@
 #!/bin/bash
-# Desktop test: Thunderbird in Xpra, reached over ssh with keys from a
-# mounted authorized_keys file. A store, the desktop, and an Xpra client in
+# Desktop test: Thunderbird in Xpra, reached over ssh with the keys in a
+# mounted desktop-keys directory (filled by deploy/desktop-keys.sh). A store, the desktop, and an Xpra client in
 # a third container on a private network. Everything is removed afterwards
 # (KEEP=1 leaves it running).
 set -u
@@ -30,14 +30,23 @@ T=$(mktemp -d); chmod 755 "$T"
 mkdir -p "$T/hub"
 printf 'simguru:{PLAIN}%s:5000:5000::/srv/mail/simguru::\n' "$(head -c 12 /dev/urandom | base64)" > "$T/hub/users"
 chmod 644 "$T/hub/users"
-for k in key other; do ssh-keygen -q -t ed25519 -N '' -C "test-$k" -f "$T/$k"; done
-# like a host user's own file: 0600, and a comment line
-{ echo "# test authorized_keys"; cat "$T/key.pub"; } > "$T/authorized_keys"; chmod 600 "$T/authorized_keys"
+for k in key other opt; do ssh-keygen -q -t ed25519 -N '' -C "test-$k" -f "$T/$k"; done
+# a host user's own authorized_keys: 0600, a comment, and a key with options
+{ echo "# host keys"; printf 'from="10.9.9.9" '; cat "$T/opt.pub"; } > "$T/host_ak"; chmod 600 "$T/host_ak"
+KD=$T/keys
+sh "$HERE/deploy/desktop-keys.sh" "$KD" "$T/key.pub" "$T/host_ak" "$T/missing.pub" > "$T/dk.out"
+sh "$HERE/deploy/desktop-keys.sh" "$KD" "$T/key.pub" "$T/host_ak" > "$T/dk2.out"
+[ "$(grep -c '^ssh-' "$KD/authorized_keys")" = 1 ] && grep -q test-key "$KD/authorized_keys" && [ ! -s "$T/dk2.out" ] \
+  && ok "desktop-keys.sh copies a local key once, skips a key with options" || bad "desktop-keys.sh: $(cat "$T/dk.out" "$KD/authorized_keys")"
+awk '{print $2}' "$T/other.pub" > "$KD/removed"
+sh "$HERE/deploy/desktop-keys.sh" "$KD" "$T/other.pub" >/dev/null
+grep -q test-other "$KD/authorized_keys" && bad "a removed key was copied in again" || ok "a key removed in the UI is not copied in again"
+: > "$KD/removed"
 
 echo "== start"
 podman network create $NET >/dev/null
 podman run -d --name $P-store --network $NET -v "$T/hub:/etc/mailhub:z" localhost/mailhub-store:dev >/dev/null
-podman run -d --name $P-desktop --network $NET -v "$T/authorized_keys:/etc/mailhub-ssh/authorized_keys:ro" \
+podman run -d --name $P-desktop --network $NET -v "$KD:/etc/mailhub-ssh:ro,z" \
   -v $P-home:/home/tb -v $P-hostkeys:/etc/ssh/keys -p 127.0.0.1:12222:22 localhost/mailhub-desktop:dev >/dev/null
 
 SSHO=(-p 12222 -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=10)
@@ -56,15 +65,16 @@ as key root true 2>/dev/null && bad "root login" || ok "root cannot sign in, eve
 ssh "${SSHO[@]}" -o PubkeyAuthentication=no -o PreferredAuthentications=password,keyboard-interactive \
   tb@127.0.0.1 true 2>/dev/null && bad "password login" || ok "no password or keyboard-interactive login"
 
-cat "$T/other.pub" >> "$T/authorized_keys"       # as ssh-copy-id does: in place
-as other tb true 2>/dev/null && ok "a key appended on the host works at once" || bad "appended key"
-grep -v test-other "$T/authorized_keys" > "$T/ak.new"; cat "$T/ak.new" > "$T/authorized_keys"
-as other tb true 2>/dev/null && bad "removed key still works" || ok "a key removed on the host is refused at once"
+{ cat "$KD/authorized_keys" "$T/other.pub"; } > "$KD/ak.new"; mv "$KD/ak.new" "$KD/authorized_keys"   # as the admin UI does: rename
+as other tb true 2>/dev/null && ok "a key added (file replaced) works at once" || bad "added key"
+grep -v test-other "$KD/authorized_keys" > "$KD/ak.new"; mv "$KD/ak.new" "$KD/authorized_keys"
+as other tb true 2>/dev/null && bad "removed key still works" || ok "a key removed is refused at once"
+as opt tb true 2>/dev/null && bad "the key with options got in" || ok "a host key with options was not carried over"
 
 as key tb -W $P-store:143 </dev/null 2>/dev/null | head -c 4 | grep -q . && bad "port forwarding allowed" \
   || ok "ssh forwarding is refused"
-as key tb "timeout 3 bash -c 'echo > /dev/tcp/$P-store/143'" 2>/dev/null && ok "the store's IMAP is reachable from the desktop" \
-  || bad "store IMAP from the desktop"
+as key tb "timeout 3 bash -c 'echo > /dev/tcp/$P-store/143'" 2>"$T/imap.err" && ok "the store's IMAP is reachable from the desktop" \
+  || bad "store IMAP from the desktop: $(cat "$T/imap.err")"
 
 # A real client: Xpra attaches over ssh (as a user's client would), from another container
 podman run -d --name $P-client --network $NET -v "$T/key:/k:ro" localhost/mailhub-xpraclient:dev sh -c \

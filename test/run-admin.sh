@@ -209,6 +209,45 @@ logs = "".join(subprocess.run(["podman", "logs", f"{P}-{c}"], capture_output=Tru
 files = subprocess.run(["grep", "-rl", "-e", alice, "-e", bob2, os.path.join(T, "hub")], capture_output=True, text=True).stdout
 ok(alice not in logs and bob2 not in logs and not files, "no password in the logs or the site files")
 
+# --- desktop keys
+kd = os.path.join(T, "hub", "desktop-keys")
+def kgen(name, *args):
+    subprocess.run(["ssh-keygen", "-q", "-N", "", "-C", name, "-f", os.path.join(T, name), *args], check=True)
+    return open(os.path.join(T, name + ".pub")).read().strip()
+def kfp(name):
+    return subprocess.run(["ssh-keygen", "-lf", os.path.join(T, name + ".pub")], capture_output=True, text=True).stdout.split()[1]
+ed = kgen("k-ed", "-t", "ed25519")
+rsa = kgen("k-rsa", "-t", "rsa", "-b", "3072")
+weak = kgen("k-weak", "-t", "rsa", "-b", "1024")
+s, _, d = w.req("GET", "/keys")
+ok(s == 200 and "No keys" in d, "Desktop keys page, empty")
+s, _, d = w.post("/keys/add", {"keys": ed + "\n\n" + rsa + "\n"})
+ak = lambda: open(os.path.join(kd, "authorized_keys")).read()
+ok("Added 2 keys." in d and ed in ak() and rsa in ak() and kfp("k-ed") in d and kfp("k-rsa") in d,
+   "two keys added in one paste; fingerprints match ssh-keygen")
+s, _, d = w.post("/keys/add", {"keys": ed})
+ok("Added 0 keys. 1 already there." in d and ak().count(ed.split()[1]) == 1, "a key already there is not added twice")
+before = ak()
+for bad_text, what in ((open(os.path.join(T, "k-ed")).read(), "a private key"),
+                       ('from="1.2.3.4" ' + ed, "a key with options"),
+                       (weak, "a 1024-bit RSA key"),
+                       ("ssh-ed25519 AAAAnotbase64!!", "bad key data"),
+                       ("ssh-ed25519 " + rsa.split()[1], "a key of the wrong type")):
+    s, _, d = w.post("/keys/add", {"keys": bad_text})
+    ok("class=\"msg err\"" in d or "msg err" in d, f"refused: {what}")
+ok(ak() == before, "nothing written by a refused paste")
+k3 = kgen("k-x", "-t", "ed25519")
+s, _, d = w.post("/keys/add", {"keys": k3.rsplit(" ", 1)[0] + " <script>x</script>"})
+ok("<script>x" not in d and "&lt;script&gt;" in d, "a key comment is shown escaped")
+s, _, d = w.post("/keys/delete", {"fp": kfp("k-rsa")})
+ok("tick" in d and rsa in ak(), "removing a key needs 'sure'")
+s, _, d = w.post("/keys/delete", {"fp": kfp("k-rsa"), "confirm": "yes"})
+rem = open(os.path.join(kd, "removed")).read()
+ok("Removed " + kfp("k-rsa") in d and rsa.split()[1] not in ak() and rsa.split()[1] in rem,
+   "key removed, and remembered so install.sh does not copy it in again")
+s, _, d = w.post("/keys/add", {"keys": rsa})
+ok("Added 1 key." in d and rsa.split()[1] not in open(os.path.join(kd, "removed")).read(), "adding it back clears the removal")
+
 s, _, _ = w.post("/logout", {})
 s, loc, _ = w.req("GET", "/users")
 ok(loc == "/login", "signed out")

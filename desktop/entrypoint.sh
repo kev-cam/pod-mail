@@ -6,8 +6,8 @@ mkdir -p /run/sshd /etc/ssh/keys
 for t in ed25519 rsa; do   # host keys kept in a volume: clients see the same host
   [ -f /etc/ssh/keys/ssh_host_${t}_key ] || ssh-keygen -q -t $t -N '' -f /etc/ssh/keys/ssh_host_${t}_key
 done
-if [ ! -s /etc/mailhub-ssh/authorized_keys ]; then
-  echo "mailhub-desktop: WARNING: no keys at /etc/mailhub-ssh/authorized_keys; nobody can sign in" >&2
+if ! grep -q "^[a-z]" /etc/mailhub-ssh/authorized_keys 2>/dev/null; then
+  echo "mailhub-desktop: WARNING: no keys at /etc/mailhub-ssh/authorized_keys; nobody can sign in until one is added (admin UI, Desktop keys)" >&2
 fi
 chown tb:tb /home/tb
 install -d -o tb -g tb -m 700 /home/tb/.xpra /run/user/1000
