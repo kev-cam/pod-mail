@@ -13,7 +13,7 @@ SimGuru email agent and for other mail-driven tools.
 | 1b | Peer sync: several hubs, and an existing Dovecot server, kept identical (two-way or pull) | **done** |
 | 1c | Admin web interface: mail users and outside accounts | **done** |
 | 2 | Outgoing through the Comcast relay with DKIM; optional SMTP/SMTPS intake; DNS tools | next |
-| 3 | Webmail (Roundcube), Thunderbird over Xpra, HTTPS front door | |
+| 3 | Thunderbird over Xpra (**done**); webmail (Roundcube), HTTPS front door | part |
 | 4 | Attachments split out, served over HTTPS by message id | |
 | 5 | Thunderbird/FiltaQuilla filter rules converted to Sieve | |
 | 6 | Catch-all for the HE alias domains, migration off HE | |
@@ -136,6 +136,25 @@ directory read-write and a secrets volume that the fetcher mounts read-only.
 - It is plain HTTP for now: keep it on 127.0.0.1 (the default) and use
   `ssh -L 10180:127.0.0.1:10180 <host>` until the HTTPS front door (step 3).
 
+**desktop/**: Thunderbird in an Xpra session, for reading the hub's mail
+from anywhere with an Xpra client over ssh:
+
+    xpra attach ssh://tb@127.0.0.1:2222/                                # on the host
+    xpra attach ssh://tb@127.0.0.1:2222/ --ssh="ssh -J dkc@host"        # from elsewhere
+
+- The only login is `tb`, by ssh key only (no passwords, no root, no
+  forwarding). The keys are the host user's own `~/.ssh/authorized_keys`,
+  mounted read-only and read at every login, so the people who can ssh to
+  the host as that user are the ones who get Thunderbird. Adding or deleting
+  lines in place (`ssh-copy-id`, `>>`) takes effect at once; an editor that
+  replaces the file needs `systemctl --user restart mailhub-desktop`.
+- ssh is published on 127.0.0.1:2222 (`MAILHUB_DESKTOP_PUBLISH`); from
+  another machine go through the host's own sshd with `-J`, as above.
+- Thunderbird is started again when it is closed. Its profile and the ssh
+  host keys are kept in volumes. In Thunderbird the hub is IMAP server
+  `store`, port 143, no encryption, with your mail login.
+- Xpra comes from xpra.org's repository (Debian 13 does not package it).
+
 ## Deploy
 
     deploy/install.sh ~/mailhub-site --admin NAME     # first install
@@ -156,8 +175,10 @@ when SITE_DIR has a `peers.toml`. A missing `users` file, `accounts.d/` and
 `peers.toml` or `fetch.toml` is missing or a config does not validate, and it
 never reads a secret. IMAP is published on 127.0.0.1:10143
 (`MAILHUB_IMAP_PUBLISH`), the admin interface on 127.0.0.1:10180
-(`MAILHUB_ADMIN_PUBLISH`; empty for none). Stop everything with
-`systemctl --user stop mailhub-admin mailhub-fetch mailhub-peersync mailhub-store`.
+(`MAILHUB_ADMIN_PUBLISH`; empty for none), and `mailhub-desktop` on
+127.0.0.1:2222 when `~/.ssh/authorized_keys` exists (`MAILHUB_DESKTOP_PUBLISH`,
+`MAILHUB_AUTHORIZED_KEYS`). Stop everything with
+`systemctl --user stop mailhub-desktop mailhub-admin mailhub-fetch mailhub-peersync mailhub-store`.
 
 ## Test
 
@@ -196,6 +217,16 @@ account and the fetcher picking it up (waiting mail and push), the password
 file's mode and owner, switching an account off, the delete guards, deleting
 an account and a user, the command-line `passwd`, and no password in any
 log or site file.
+
+    bash test/run-desktop.sh      # Thunderbird over Xpra/ssh
+
+A store, the desktop with a mounted authorized_keys, and an Xpra client in
+a third container. Checks: key login and Thunderbird running in the session;
+other keys, root and passwords refused; a key appended or removed on the
+host takes effect at once; forwarding refused; the store reachable; a real
+Xpra client attaching over ssh and being shown Thunderbird's window;
+Thunderbird restarting after it is closed; host key and profile kept across
+a restart.
 
 ## Licence
 

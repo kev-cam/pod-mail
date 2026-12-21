@@ -1,0 +1,31 @@
+# mailhub desktop: Thunderbird in an Xpra session, reached with Xpra over ssh.
+# Logins are by ssh key only, for the one user "tb"; the keys are read from
+# /etc/mailhub-ssh/authorized_keys, the host user's own authorized_keys file
+# mounted read-only, at every login (so adding or removing a key on the host
+# takes effect without a restart). The Thunderbird profile is kept in /home/tb.
+FROM docker.io/library/debian:trixie-slim
+# Debian 13 has no xpra package: it comes from xpra.org's own repository.
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates wget \
+ && wget -qO /usr/share/keyrings/xpra.asc https://xpra.org/xpra.asc \
+ && printf 'Types: deb\nURIs: https://xpra.org\nSuites: trixie\nComponents: main\nSigned-By: /usr/share/keyrings/xpra.asc\n' \
+      > /etc/apt/sources.list.d/xpra.sources \
+ && apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      xpra-server xpra-x11 xpra-codecs xpra-client thunderbird openssh-server xvfb \
+      fonts-dejavu-core fonts-liberation2 xauth procps dbus-x11 python3-xdg \
+ && apt-get purge -y wget && apt-get autoremove -y \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd -u 1000 -m -d /home/tb -s /bin/bash tb \
+ && usermod -p '*' tb \
+ && rm -f /etc/ssh/ssh_host_*
+COPY sshd_config /etc/ssh/sshd_config
+COPY authorized-keys.sh /usr/local/sbin/mailhub-authorized-keys
+COPY xpra.conf /etc/xpra/conf.d/99-mailhub.conf
+COPY entrypoint.sh /usr/local/bin/mailhub-desktop
+COPY thunderbird.sh /usr/local/bin/mailhub-thunderbird
+RUN chmod 755 /usr/local/sbin/mailhub-authorized-keys /usr/local/bin/mailhub-desktop /usr/local/bin/mailhub-thunderbird \
+ && chmod 644 /etc/ssh/sshd_config /etc/xpra/conf.d/99-mailhub.conf
+EXPOSE 22
+VOLUME ["/home/tb", "/etc/ssh/keys"]
+ENTRYPOINT ["/usr/local/bin/mailhub-desktop"]

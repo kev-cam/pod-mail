@@ -1,0 +1,25 @@
+# mailhub desktop: ssh is only the way in to the Xpra session.
+Port 22
+HostKey /etc/ssh/keys/ssh_host_ed25519_key
+HostKey /etc/ssh/keys/ssh_host_rsa_key
+AllowUsers tb
+PermitRootLogin no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+# The keys come from the host's authorized_keys, mounted read-only and owned
+# by root in here; read it as root on every login.
+AuthorizedKeysFile none
+AuthorizedKeysCommand /usr/local/sbin/mailhub-authorized-keys %u
+AuthorizedKeysCommandUser root
+UsePAM no
+AllowTcpForwarding no
+AllowAgentForwarding no
+AllowStreamLocalForwarding no
+X11Forwarding no
+PermitTunnel no
+PermitUserEnvironment no
+PrintMotd no
+LoginGraceTime 30
+MaxAuthTries 4
+Subsystem sftp internal-sftp

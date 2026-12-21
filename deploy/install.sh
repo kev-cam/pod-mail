@@ -30,12 +30,16 @@
 #                          empty: not published)
 #   MAILHUB_ADMIN_PUBLISH  where the admin UI is published (default
 #                          127.0.0.1:10180; empty: no admin UI)
+#   MAILHUB_DESKTOP_PUBLISH  where the Thunderbird desktop's ssh is published
+#                          (default 127.0.0.1:2222; empty: no desktop)
+#   MAILHUB_AUTHORIZED_KEYS  the keys that may use it, mounted read-only
+#                          (default ~/.ssh/authorized_keys; missing: no desktop)
 #   MAILHUB_NAME           prefix for units, containers and volumes (default mailhub)
 #
 # For the services to run without a login session: loginctl enable-linger.
 set -eu
 HERE=$(cd "$(dirname "$0")/.." && pwd)
-usage() { sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,39p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 [ $# -ge 1 ] || usage
 case "$1" in -*) usage;; esac
 mkdir -p "$1"
@@ -54,6 +58,9 @@ IMAP=${MAILHUB_IMAP_PUBLISH-127.0.0.1:10143}
 ADMIN=${MAILHUB_ADMIN_PUBLISH-127.0.0.1:10180}
 IMG=localhost/mailhub-store:latest
 FIMG=localhost/mailhub-fetch:latest
+DIMG=localhost/mailhub-desktop:latest
+DESKTOP=${MAILHUB_DESKTOP_PUBLISH-127.0.0.1:2222}
+KEYS=${MAILHUB_AUTHORIZED_KEYS:-$HOME/.ssh/authorized_keys}
 Q=${XDG_CONFIG_HOME:-$HOME/.config}/containers/systemd
 die() { echo "install: $*" >&2; exit 1; }
 
@@ -210,6 +217,51 @@ else
   rm -f "$Q/$N-admin.container"
 fi
 
+if [ -n "$DESKTOP" ] && [ ! -f "$KEYS" ]; then
+  echo "install: no $KEYS: the Thunderbird desktop is left out (set MAILHUB_AUTHORIZED_KEYS, or MAILHUB_DESKTOP_PUBLISH= to silence this)" >&2
+  DESKTOP=
+fi
+if [ -n "$DESKTOP" ]; then
+  KEYS=$(cd "$(dirname "$KEYS")" && pwd)/$(basename "$KEYS")
+  echo "== build $DIMG (Thunderbird + Xpra; the first build takes a while)"
+  podman build -q -t $DIMG "$HERE/desktop" >/dev/null
+  for v in desktop-home desktop-hostkeys; do
+    cat > "$Q/$N-$v.volume" <<EOF
+# pod-mail volume (written by deploy/install.sh)
+[Volume]
+VolumeName=$N-$v
+EOF
+  done
+  # The keys file is mounted as it is (no relabelling: it is the host's own).
+  # Appending or deleting lines in place takes effect at once; an editor that
+  # replaces the file needs a restart of $N-desktop.
+  cat > "$Q/$N-desktop.container" <<EOF
+# pod-mail desktop: Thunderbird in Xpra, over ssh with the keys in $KEYS (written by deploy/install.sh)
+[Unit]
+Description=pod-mail Thunderbird desktop ($N)
+Requires=$N-store.service
+After=$N-store.service
+
+[Container]
+Image=$DIMG
+ContainerName=$N-desktop
+Network=$N.network
+Volume=$KEYS:/etc/mailhub-ssh/authorized_keys:ro
+Volume=$N-desktop-home.volume:/home/tb
+Volume=$N-desktop-hostkeys.volume:/etc/ssh/keys
+PublishPort=$DESKTOP:22
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target
+EOF
+  units="$units $N-desktop"
+else
+  rm -f "$Q/$N-desktop.container"
+fi
+
 if [ -f "$SITE/peers.toml" ]; then
   secret_lines peers.toml 5000 1
   podman run --rm --user 5000 -v "$SITE:/etc/mailhub:ro,z" ${SECRET_ARGS[@]+"${SECRET_ARGS[@]}"} $IMG peersync --check \
@@ -247,7 +299,7 @@ if [ "$START" = --start ]; then
   # systemd remembers a network/volume unit as done even if the network or
   # volume was removed since: make it create them again
   podman network exists $N || systemctl --user restart $N-network.service
-  for v in mail secrets fetch-state; do
+  for v in mail secrets fetch-state ${DESKTOP:+desktop-home desktop-hostkeys}; do
     podman volume exists $N-$v || systemctl --user restart $N-$v-volume.service
   done
   systemctl --user restart $units || die "a service did not start; see: journalctl --user -u $N-store -n 30"
@@ -289,5 +341,10 @@ if [ -n "$ADMIN" ]; then
   echo "== admin UI: http://$ADMIN/  (from another machine: ssh -L ${ADMIN##*:}:$ADMIN $ME@$(hostname))"
   grep -Eq '^admins = \[ *\]' "$SITE/admin.toml" && \
     echo "   no admins yet: run again with --admin NAME"
+fi
+if [ -n "$DESKTOP" ]; then
+  echo "== Thunderbird: xpra attach ssh://tb@${DESKTOP%:*}:${DESKTOP##*:}/   (keys: $KEYS)"
+  echo "   from another machine: xpra attach ssh://tb@${DESKTOP%:*}:${DESKTOP##*:}/ --ssh=\"ssh -J $ME@$(hostname)\""
+  echo "   in Thunderbird the hub is IMAP server 'store', port 143, no encryption, your mail login"
 fi
 exit 0
