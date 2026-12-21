@@ -138,9 +138,17 @@ directory read-write and a secrets volume that the fetcher mounts read-only.
 
 ## Deploy
 
-    deploy/install.sh SITE_DIR --start
+    deploy/install.sh ~/mailhub-site --admin NAME     # first install
+    deploy/install.sh ~/mailhub-site --start          # after a git pull
 
-builds the images and installs them as rootless Podman Quadlet services of
+Run it as the ordinary user the hub belongs to, logged in as that user
+(ssh, or `machinectl shell NAME@`; `su`/`sudo` give no systemd user session),
+never as root. It checks for Podman 4.4+, subordinate uids in /etc/subuid
+and a user session, and turns on linger (or says how). `--admin NAME`
+starts the services, adds NAME to `admin.toml` and asks for its mail
+password (creating the mail user); then open http://127.0.0.1:10180/.
+
+It builds the images and installs them as rootless Podman Quadlet services of
 the current user (`systemctl --user`) on a private network `mailhub`:
 `mailhub-store`, `mailhub-fetch`, `mailhub-admin`, plus `mailhub-peersync`
 when SITE_DIR has a `peers.toml`. A missing `users` file, `accounts.d/` and
@@ -148,9 +156,8 @@ when SITE_DIR has a `peers.toml`. A missing `users` file, `accounts.d/` and
 `peers.toml` or `fetch.toml` is missing or a config does not validate, and it
 never reads a secret. IMAP is published on 127.0.0.1:10143
 (`MAILHUB_IMAP_PUBLISH`), the admin interface on 127.0.0.1:10180
-(`MAILHUB_ADMIN_PUBLISH`; empty for none). Run `loginctl enable-linger` once
-so the services run without a login. Run it again after `git pull` to
-update.
+(`MAILHUB_ADMIN_PUBLISH`; empty for none). Stop everything with
+`systemctl --user stop mailhub-admin mailhub-fetch mailhub-peersync mailhub-store`.
 
 ## Test
 

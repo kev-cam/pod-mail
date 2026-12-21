@@ -4,7 +4,14 @@
 # and the peer-sync sidecar when the site has a peers.toml. Run it again
 # after a git pull to rebuild and update.
 #
-#   deploy/install.sh SITE_DIR [--start]
+#   deploy/install.sh SITE_DIR [--start] [--admin NAME]
+#
+# Run it as the ordinary user the hub belongs to (not root, not through su:
+# log in as that user, e.g. over ssh). --start starts (or restarts) the
+# services; --admin NAME also starts them, makes NAME an admin and asks for
+# its mail password, creating the mail user if needed. SITE_DIR is created
+# if missing. A first install is therefore just:
+#   deploy/install.sh ~/mailhub-site --admin NAME
 #
 # SITE_DIR holds the site's configuration and is mounted as /etc/mailhub:
 #   users        passwd-file of mail users (see README); may start empty
@@ -28,9 +35,20 @@
 # For the services to run without a login session: loginctl enable-linger.
 set -eu
 HERE=$(cd "$(dirname "$0")/.." && pwd)
-[ $# -ge 1 ] || { sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
-SITE=$(cd "$1" && pwd)
-START=${2:-}
+usage() { sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+[ $# -ge 1 ] || usage
+case "$1" in -*) usage;; esac
+mkdir -p "$1"
+SITE=$(cd "$1" && pwd); shift
+START= ADMIN_NAME=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --start) START=--start;;
+    --admin) [ $# -ge 2 ] || usage; ADMIN_NAME=$(echo "$2" | tr A-Z a-z); START=--start; shift;;
+    *) usage;;
+  esac
+  shift
+done
 N=${MAILHUB_NAME:-mailhub}
 IMAP=${MAILHUB_IMAP_PUBLISH-127.0.0.1:10143}
 ADMIN=${MAILHUB_ADMIN_PUBLISH-127.0.0.1:10180}
@@ -38,6 +56,23 @@ IMG=localhost/mailhub-store:latest
 FIMG=localhost/mailhub-fetch:latest
 Q=${XDG_CONFIG_HOME:-$HOME/.config}/containers/systemd
 die() { echo "install: $*" >&2; exit 1; }
+
+# --- preflight: a rootless Podman with Quadlet, and a real login session
+ME=$(id -un)
+[ "$(id -u)" != 0 ] || die "run this as the user the hub belongs to, not root"
+command -v podman >/dev/null || die "podman is not installed (Debian: sudo apt install podman)"
+pv=$(podman version --format '{{.Client.Version}}' 2>/dev/null || echo 0)
+[ "$(printf '%s\n4.4\n' "${pv%%-*}" | sort -V | head -1)" = 4.4 ] || die "podman $pv is too old; Quadlet needs 4.4 or later"
+grep -q "^$ME:" /etc/subuid && grep -q "^$ME:" /etc/subgid \
+  || die "$ME has no subordinate uids for rootless Podman: sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 $ME"
+systemctl --user show-environment >/dev/null 2>&1 \
+  || die "no systemd user session for $ME: log in as $ME directly (ssh $ME@host or machinectl shell $ME@), not with su or sudo"
+[ -z "$ADMIN_NAME" ] || echo "$ADMIN_NAME" | grep -Eq '^[a-z0-9][a-z0-9._-]{0,63}$' \
+  || die "--admin: user names are lower-case letters, digits, . _ - (up to 64)"
+if [ "$(loginctl show-user "$ME" -p Linger --value 2>/dev/null)" != yes ]; then
+  loginctl enable-linger "$ME" 2>/dev/null && echo "== enabled linger: the services keep running after you log out" \
+    || echo "install: WARNING: the services stop when $ME logs out; to keep them: sudo loginctl enable-linger $ME" >&2
+fi
 
 [ -f "$SITE/users" ] || touch "$SITE/users"
 mkdir -p "$SITE/accounts.d"
@@ -209,15 +244,50 @@ fi
 systemctl --user daemon-reload
 echo "== units: $units (in $Q)"
 if [ "$START" = --start ]; then
-  systemctl --user restart $units
+  # systemd remembers a network/volume unit as done even if the network or
+  # volume was removed since: make it create them again
+  podman network exists $N || systemctl --user restart $N-network.service
+  for v in mail secrets fetch-state; do
+    podman volume exists $N-$v || systemctl --user restart $N-$v-volume.service
+  done
+  systemctl --user restart $units || die "a service did not start; see: journalctl --user -u $N-store -n 30"
   sleep 3
   systemctl --user --no-pager --lines=0 status $units | grep -E '^\S|Active:'
 else
   echo "start with: systemctl --user restart $units"
 fi
-[ -n "$ADMIN" ] && grep -q '^admins = \[\]' "$SITE/admin.toml" && cat <<EOF
-== admin UI on http://$ADMIN/ (from elsewhere: ssh -L ${ADMIN##*:}:$ADMIN <this host>)
-   no admins yet: add one to $SITE/admin.toml, then set its password:
-     podman exec -it $N-admin mailhub-admin passwd NAME
-EOF
+
+if [ -n "$ADMIN_NAME" ]; then
+  [ -n "$ADMIN" ] || die "--admin needs the admin UI (MAILHUB_ADMIN_PUBLISH is empty)"
+  # admin.toml: one-line admins = [...] list
+  if ! grep -Eq "^admins = \[.*\"$ADMIN_NAME\"" "$SITE/admin.toml"; then
+    if grep -Eq '^admins = \[ *\]' "$SITE/admin.toml"; then
+      sed -i -E "s/^admins = \[ *\]/admins = [\"$ADMIN_NAME\"]/" "$SITE/admin.toml"
+    elif grep -Eq '^admins = \[.*\]' "$SITE/admin.toml"; then
+      sed -i -E "s/^admins = \[/admins = [\"$ADMIN_NAME\", /" "$SITE/admin.toml"
+    else
+      die "cannot find a one-line 'admins = [...]' in $SITE/admin.toml; add $ADMIN_NAME by hand"
+    fi
+    echo "== $ADMIN_NAME is an admin ($SITE/admin.toml)"
+  fi
+  for i in $(seq 30); do
+    [ "$(podman inspect -f '{{.State.Running}}' $N-admin 2>/dev/null)" = true ] && break; sleep 1
+  done
+  if grep -q "^$ADMIN_NAME:" "$SITE/users" && [ -t 0 ]; then
+    read -r -p "$ADMIN_NAME already has a mail password; set a new one? [y/N] " a
+    case "$a" in y*|Y*) ;; *) ADMIN_NAME=;; esac
+  fi
+  if [ -n "$ADMIN_NAME" ]; then
+    if [ -t 0 ]; then
+      podman exec -it $N-admin mailhub-admin passwd "$ADMIN_NAME" || die "password not set; retry: podman exec -it $N-admin mailhub-admin passwd $ADMIN_NAME"
+    else  # password on stdin, one line
+      podman exec -i $N-admin mailhub-admin passwd "$ADMIN_NAME" --stdin || die "password not set"
+    fi
+  fi
+fi
+if [ -n "$ADMIN" ]; then
+  echo "== admin UI: http://$ADMIN/  (from another machine: ssh -L ${ADMIN##*:}:$ADMIN $ME@$(hostname))"
+  grep -Eq '^admins = \[ *\]' "$SITE/admin.toml" && \
+    echo "   no admins yet: run again with --admin NAME"
+fi
 exit 0
