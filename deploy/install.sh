@@ -37,6 +37,8 @@
 #                          127.0.0.1:10180; empty: no admin UI)
 #   MAILHUB_DESKTOP_PUBLISH  where the Thunderbird desktop's ssh is published
 #                          (default 127.0.0.1:2222; empty: no desktop)
+#   MAILHUB_XPRA_HOSTS     more find-xpra hosts.d directories to list the
+#                          desktop in (it always goes in your own)
 #   MAILHUB_LOCAL_KEYS     files to copy desktop keys from (default
 #                          ~/.ssh/*.pub ~/.ssh/authorized_keys; "none": none)
 #   MAILHUB_NAME           prefix for units, containers and volumes (default mailhub)
@@ -44,7 +46,7 @@
 # For the services to run without a login session: loginctl enable-linger.
 set -eu
 HERE=$(cd "$(dirname "$0")/.." && pwd)
-usage() { sed -n '2,44p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,46p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 [ $# -ge 1 ] || usage
 case "$1" in -*) usage;; esac
 mkdir -p "$1"
@@ -87,6 +89,7 @@ fi
 
 [ -f "$SITE/users" ] || touch "$SITE/users"
 mkdir -p "$SITE/accounts.d"
+mkdir -p -m 700 "$SITE/setup"; rm -f "$SITE/.setup-token"   # (older installs kept the key there)
 [ -f "$SITE/admin.toml" ] || cat > "$SITE/admin.toml" <<'EOF'
 # Mail users who may sign in to the admin web interface, with their mail
 # password. The first one is set up in the browser, with the link
@@ -205,6 +208,7 @@ After=$N-store.service
 Image=$IMG
 ContainerName=$N-admin
 Network=$N.network
+NetworkAlias=admin
 Volume=$SITE:/etc/mailhub:z
 Volume=$N-secrets.volume:/var/lib/mailhub/secrets
 PublishPort=$ADMIN:8080
@@ -253,6 +257,7 @@ Image=$DIMG
 ContainerName=$N-desktop
 Network=$N.network
 Volume=$SITE/desktop-keys:/etc/mailhub-ssh:ro,z
+Volume=$SITE/setup:/etc/mailhub-setup:ro,z
 Volume=$N-desktop-home.volume:/home/tb
 Volume=$N-desktop-hostkeys.volume:/etc/ssh/keys
 PublishPort=$DESKTOP:22
@@ -264,6 +269,15 @@ Restart=always
 WantedBy=default.target
 EOF
   units="$units $N-desktop"
+  # find-xpra (xpra-tools) reads host files from hosts.d at startup: list
+  # this desktop there, for the installing user and any MAILHUB_XPRA_HOSTS
+  # directories (say, a Windows user's, whose ssh= line is needed there).
+  dhost=${DESKTOP%:*}; [ "$dhost" = 0.0.0.0 ] && dhost=127.0.0.1
+  for d in "${XDG_CONFIG_HOME:-$HOME/.config}/find-xpra/hosts.d" ${MAILHUB_XPRA_HOSTS-}; do
+    mkdir -p "$d" 2>/dev/null && { printf '%s\n' "# pod-mail desktop $N (written by deploy/install.sh)" \
+      mode=ssh "host=$dhost" "ssh-port=${DESKTOP##*:}" username=tb port=100 > "$d/$N.xpra"; } 2>/dev/null \
+      && echo "== find-xpra host: $d/$N.xpra" || echo "install: cannot write $d/$N.xpra" >&2
+  done
 else
   rm -f "$Q/$N-desktop.container"
 fi
@@ -351,9 +365,10 @@ if [ -n "$ADMIN" ]; then
       [ "$(podman inspect -f '{{.State.Running}}' $N-admin 2>/dev/null)" = true ] && break; sleep 1
     done
     sleep 2
-    if [ -s "$SITE/.setup-token" ]; then
+    if [ -s "$SITE/setup/token" ]; then
       echo "== no admin yet: set one up in the browser (the link works once):"
-      echo "   http://$ADMIN/setup?token=$(cat "$SITE/.setup-token")"
+      echo "   http://$ADMIN/setup?token=$(cat "$SITE/setup/token")"
+      [ -n "$DESKTOP" ] && echo "   (or attach to the desktop: Firefox opens it there)"
     fi
   fi
 fi

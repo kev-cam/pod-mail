@@ -26,8 +26,11 @@ COPY xpra.conf /etc/xpra/conf.d/99-mailhub.conf
 COPY entrypoint.sh /usr/local/bin/mailhub-desktop
 COPY thunderbird.sh /usr/local/bin/mailhub-thunderbird
 COPY mimeapps.list /etc/xdg/mimeapps.list
-RUN chmod 755 /usr/local/sbin/mailhub-authorized-keys /usr/local/bin/mailhub-desktop /usr/local/bin/mailhub-thunderbird \
- && chmod 644 /etc/ssh/sshd_config /etc/xpra/conf.d/99-mailhub.conf /etc/xdg/mimeapps.list
+COPY admin-ui.sh /usr/local/bin/mailhub-admin-ui
+COPY mailhub-admin.desktop /usr/share/applications/mailhub-admin.desktop
+RUN chmod 755 /usr/local/sbin/mailhub-authorized-keys /usr/local/bin/mailhub-desktop /usr/local/bin/mailhub-thunderbird /usr/local/bin/mailhub-admin-ui \
+ && chmod 644 /etc/ssh/sshd_config /etc/xpra/conf.d/99-mailhub.conf /etc/xdg/mimeapps.list \
+      /usr/share/applications/mailhub-admin.desktop
 EXPOSE 22
 VOLUME ["/home/tb", "/etc/ssh/keys"]
 ENTRYPOINT ["/usr/local/bin/mailhub-desktop"]

@@ -133,7 +133,7 @@ directory read-write and a secrets volume that the fetcher mounts read-only.
   up to ten minutes.
   Forms carry a CSRF token and cross-site posts are refused.
 - The first admin is set up in the browser. While no admin can sign in, the
-  service keeps a one-time key (`SITE/.setup-token`, mode 600) and serves
+  service keeps a one-time key (`SITE/setup/token`, mode 600) and serves
   `/setup?token=KEY`, where the admin's name (one listed in `admin.toml`, or
   any name, then added there) and password are chosen; it signs straight
   in, and the key is removed. `deploy/install.sh` prints the link, and the

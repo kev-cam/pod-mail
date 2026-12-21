@@ -46,7 +46,8 @@ grep -q test-other "$KD/authorized_keys" && bad "a removed key was copied in aga
 echo "== start"
 podman network create $NET >/dev/null
 podman run -d --name $P-store --network $NET -v "$T/hub:/etc/mailhub:z" localhost/mailhub-store:dev >/dev/null
-podman run -d --name $P-desktop --network $NET -v "$KD:/etc/mailhub-ssh:ro,z" \
+mkdir -p -m 700 "$T/setup"; echo testkey123 > "$T/setup/token"; chmod 600 "$T/setup/token"
+podman run -d --name $P-desktop --network $NET -v "$KD:/etc/mailhub-ssh:ro,z" -v "$T/setup:/etc/mailhub-setup:ro,z" \
   -v $P-home:/home/tb -v $P-hostkeys:/etc/ssh/keys -p 127.0.0.1:12222:22 localhost/mailhub-desktop:dev >/dev/null
 
 SSHO=(-p 12222 -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=10)
@@ -58,6 +59,14 @@ wait_for() { # timeout cmd...
 tb_running() { as key tb 'pgrep -x thunderbird || pgrep -f /usr/lib/thunderbird/thunderbird'; }
 
 wait_for 40 tb_running && ok "ssh with the mounted key; Thunderbird running in the session" || bad "key login / Thunderbird"
+wait_for 30 as key tb 'pgrep -f "setup[?]token=testkey123"' \
+  && ok "a waiting setup link opens in Firefox in the session" || bad "setup link not opened: $(as key tb 'ls -l /run/user/1000; pgrep -af firefox')"
+[ "$(as key tb 'cat /run/user/1000/mailhub-setup-token')" = testkey123 ] && ok "the setup key is copied where tb can read it" || bad "setup key copy"
+as key tb 'grep -q "^Exec=mailhub-admin-ui" /usr/share/applications/mailhub-admin.desktop && command -v mailhub-admin-ui' >/dev/null \
+  && ok "the Mail hub admin launcher is in the menu" || bad "launcher missing"
+as key tb 'pkill -f firefox-esr' || true
+rm -f "$T/setup/token"
+wait_for 10 as key tb '! test -e /run/user/1000/mailhub-setup-token' && ok "a used setup key is dropped from the session" || bad "stale setup key kept"
 as key tb 'xpra list' 2>/dev/null | grep -q 'LIVE session at :100' && ok "Xpra session :100 is live" || bad "xpra list"
 as key tb 'xdg-mime query default x-scheme-handler/https' 2>/dev/null | grep -q '^firefox-esr.desktop$' \
   && ok "web links go to Firefox ESR" || bad "default browser: $(as key tb 'xdg-mime query default x-scheme-handler/https' 2>&1)"

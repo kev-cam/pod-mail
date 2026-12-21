@@ -23,7 +23,7 @@ the store); only the users listed in /etc/mailhub/admin.toml (`admins =
 
 The first admin is set up in the browser: while no admin can sign in (no
 name in admin.toml is a mail user with a password), the server keeps a
-one-time key in /etc/mailhub/.setup-token and serves /setup?token=KEY,
+one-time key in /etc/mailhub/setup/token and serves /setup?token=KEY,
 where the first admin picks a name (one listed in admin.toml, or any name
 when none is) and a password. deploy/install.sh prints that link, and the
 server logs it. The key is removed once it has been used. From the command
@@ -82,7 +82,7 @@ class Site:
         self.accounts_dir = os.path.join(root, "accounts.d")
         self.secrets = secrets_dir
         self.lockfile = os.path.join(root, ".admin.lock")
-        self.setup_path = os.path.join(root, ".setup-token")
+        self.setup_path = os.path.join(root, "setup", "token")
         self.keys_dir = os.path.join(root, "desktop-keys")
         self.keys_path = os.path.join(self.keys_dir, "authorized_keys")
         self.removed_path = os.path.join(self.keys_dir, "removed")
@@ -236,6 +236,7 @@ class Site:
         if not create:
             return None
         tok = secrets.token_urlsafe(24)
+        os.makedirs(os.path.dirname(self.setup_path), mode=0o700, exist_ok=True)
         self.write_atomic(self.setup_path, tok + "\n", mode=0o600)
         return tok
 
@@ -535,7 +536,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Referrer-Policy", "same-origin")
         self.send_header("Content-Security-Policy",
                          "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; "
                          "frame-ancestors 'none'; base-uri 'none'")
@@ -590,9 +591,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return None
 
     def same_origin(self):
+        # Browsers send "Origin: null" on a same-site form POST when the
+        # page's referrer policy is no-referrer, so a null Origin falls
+        # back to Sec-Fetch-Site, which every current browser sends.
         origin = self.headers.get("Origin")
-        if not origin or origin == "null":
-            return origin != "null"
+        site = self.headers.get("Sec-Fetch-Site")
+        if site and site not in ("same-origin", "none"):
+            return False
+        if not origin:
+            return True
+        if origin == "null":
+            return site == "same-origin"
         return urllib.parse.urlsplit(origin).netloc == self.headers.get("Host", "")
 
     # --- routing

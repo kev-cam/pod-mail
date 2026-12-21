@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Mail hub admin
+Comment=Users, mail accounts and desktop keys of this hub
+Exec=mailhub-admin-ui
+Icon=firefox-esr
+Categories=Network;Email;

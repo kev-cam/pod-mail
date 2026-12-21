@@ -48,7 +48,12 @@ def start(site):
 def req(method, path, form=None, cookie=None, origin=True):
     c = http.client.HTTPConnection("127.0.0.1", 10181, timeout=30)
     h = {"Host": "127.0.0.1:10181"}
-    if origin:
+    if origin == "browser":
+        # what a browser sends for a same-site form POST from a page
+        # whose referrer policy hides the origin
+        h["Origin"] = "null"
+        h["Sec-Fetch-Site"] = "same-origin"
+    elif origin:
         h["Origin"] = "http://127.0.0.1:10181"
     if cookie:
         h["Cookie"] = cookie
@@ -71,7 +76,7 @@ def imap_ok(u, pw):
 PW = "correct horse battery"
 # --- hub 1: kc is listed in admin.toml but has no password
 start("listed")
-tokf = os.path.join(T, "listed", ".setup-token")
+tokf = os.path.join(T, "listed", "setup", "token")
 ok(os.path.exists(tokf) and oct(os.stat(tokf).st_mode)[-3:] == "600", "a one-time key is made, mode 600")
 tok = open(tokf).read().strip()
 logs = subprocess.run(["podman", "logs", f"{P}-admin"], capture_output=True, text=True)
@@ -91,11 +96,21 @@ c.request("POST", "/setup", urllib.parse.urlencode({"token": tok, "user": "kc", 
           {"Origin": "http://evil.example", "Content-Type": "application/x-www-form-urlencoded"})
 r = c.getresponse(); r.read()
 ok(r.status == 403 and "kc:" not in open(os.path.join(T, "listed", "users")).read(), "a cross-site setup form is refused")
+for hd, what in (({"Origin": "null"}, "a null origin with no fetch metadata"),
+                 ({"Origin": "null", "Sec-Fetch-Site": "cross-site"}, "a cross-site null origin"),
+                 ({"Sec-Fetch-Site": "cross-site"}, "a cross-site form with no Origin")):
+    c = http.client.HTTPConnection("127.0.0.1", 10181, timeout=30)
+    c.request("POST", "/setup", urllib.parse.urlencode({"token": tok, "user": "kc", "password": PW, "password2": PW}),
+              dict(hd, **{"Content-Type": "application/x-www-form-urlencoded"}))
+    r = c.getresponse(); r.read()
+    ok(r.status == 403 and "kc:" not in open(os.path.join(T, "listed", "users")).read(), what + " is refused")
+s, _, d, _ = req("POST", "/setup", {"token": tok, "user": "eve", "password": PW, "password2": PW}, origin="browser")
+ok(s == 400 and "not listed" in d, "a browser's same-site form (Origin null) gets through the origin check")
 s, _, d, _ = req("POST", "/setup", {"token": tok, "user": "eve", "password": PW, "password2": PW})
 ok(s == 400 and "not listed" in d, "a name not listed in admin.toml is refused")
 s, _, d, _ = req("POST", "/setup", {"token": tok, "user": "kc", "password": "short", "password2": "short"})
 ok(s == 400 and "at least" in d, "a short password is refused")
-s, loc, d, ck = req("POST", "/setup", {"token": tok, "user": "kc", "password": PW, "password2": PW})
+s, loc, d, ck = req("POST", "/setup", {"token": tok, "user": "kc", "password": PW, "password2": PW}, origin="browser")
 ok(s == 303 and loc.startswith("/users") and ck.startswith("mhadmin="), "set up: signed in at once")
 s, _, d, _ = req("GET", loc, cookie=ck)
 ok(s == 200 and "Welcome, kc" in d, "the users page welcomes the new admin")
@@ -110,7 +125,7 @@ ok(imap_ok("kc", PW), "a used key cannot reset the password")
 
 # --- hub 2: no admins listed: the name is chosen on the page
 start("open")
-tok = open(os.path.join(T, "open", ".setup-token")).read().strip()
+tok = open(os.path.join(T, "open", "setup", "token")).read().strip()
 s, _, d, _ = req("GET", f"/setup?token={tok}")
 ok(s == 200 and 'name=user required' in d, "no admins listed: the page asks for a name")
 s, _, d, _ = req("POST", "/setup", {"token": tok, "user": "Bad Name", "password": PW, "password2": PW})
@@ -123,7 +138,7 @@ logs = subprocess.run(["podman", "logs", f"{P}-admin"], capture_output=True, tex
 ok(PW not in logs.stdout + logs.stderr, "no password in the log")
 # a restart with an admin in place makes no key
 start("open")
-ok(not os.path.exists(os.path.join(T, "open", ".setup-token")), "with an admin, a restart makes no key")
+ok(not os.path.exists(os.path.join(T, "open", "setup", "token")), "with an admin, a restart makes no key")
 print("ALL PASS" if not fail else "SOME FAILED")
 sys.exit(fail)
 PY
