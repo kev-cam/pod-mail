@@ -483,7 +483,27 @@ def imap_login(host, port, user, pw, tls="none", verify=True, list_folders=False
 
 # ---------------------------------------------------------------- web
 
+# One Show/Hide button per form with password fields; it switches them all.
+# Served as a file, so the page's script policy stays 'self' only.
+SHOW_JS = """document.querySelectorAll("form").forEach(function (form) {
+  var pws = form.querySelectorAll("input[type=password]");
+  if (!pws.length) return;
+  var b = document.createElement("button");
+  b.type = "button"; b.className = "pwtoggle"; b.textContent = "Show";
+  b.setAttribute("aria-pressed", "false");
+  b.title = "Show or hide the password";
+  b.addEventListener("click", function () {
+    var show = b.getAttribute("aria-pressed") !== "true";
+    pws.forEach(function (i) { i.type = show ? "text" : "password"; });
+    b.setAttribute("aria-pressed", show ? "true" : "false");
+    b.textContent = show ? "Hide" : "Show";
+  });
+  pws[0].insertAdjacentElement("afterend", b);
+});
+"""
+
 CSS = """
+.pwtoggle{margin-left:.4em;padding:.15em .6em;font-size:.85em}
 body{font:15px/1.45 system-ui,sans-serif;margin:0;background:#f6f7f9;color:#1d2330}
 header{background:#1d2330;color:#fff;padding:.6em 1.2em;display:flex;gap:1.5em;align-items:center}
 header a{color:#cfe0ff;text-decoration:none} header a.on{color:#fff;font-weight:600}
@@ -584,7 +604,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "same-origin")
         self.send_header("Content-Security-Policy",
-                         "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; "
+                         "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; form-action 'self'; "
                          "frame-ancestors 'none'; base-uri 'none'")
         for k, v in headers:
             self.send_header(k, v)
@@ -624,7 +644,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             note = f'<div class="msg {kind}">{esc(text)}</div>'
         self.send(code, f"<!doctype html><html><head><meta charset=utf-8>"
                         f"<meta name=viewport content='width=device-width'>"
-                        f"<title>{esc(title)} - mailhub</title><style>{CSS}</style></head>"
+                        f"<title>{esc(title)} - mailhub</title><style>{CSS}</style>"
+                        f"<script src='/show-password.js' defer></script></head>"
                         f"<body><header><b>mailhub</b>{nav}</header><main>{note}{body}</main></body></html>")
 
     def flash(self, path, kind, text):
@@ -660,6 +681,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         sid, sess = self.session()
         if path == "/login":
             return self.login_page()
+        if path == "/show-password.js":
+            return self.send(200, SHOW_JS, "text/javascript; charset=utf-8")
         if path == "/setup":
             return self.first_admin_page(self.query().get("token", ""))
         if not sess:

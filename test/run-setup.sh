@@ -150,6 +150,14 @@ ok(os.path.exists(os.path.join(F, "setup", "default-admin")) and not os.path.exi
    "the default admin is marked; no setup key")
 s, _, d, _ = req("GET", "/login")
 ok("sign in as admin, password admin" in d, "the sign-in page says how to sign in")
+ok("<script src='/show-password.js' defer>" in d and "type=password" in d, "the sign-in page loads the show-password script")
+c = http.client.HTTPConnection("127.0.0.1", 10181, timeout=30); c.request("GET", "/show-password.js")
+r = c.getresponse(); js = r.read().decode()
+ok(r.status == 200 and r.getheader("Content-Type", "").startswith("text/javascript") and "pwtoggle" in js,
+   "show-password script served, signed out too")
+csp = r.getheader("Content-Security-Policy", "")
+ok("script-src 'self'" in csp and "unsafe-inline" not in csp.split("script-src")[1].split(";")[0],
+   "scripts only from the hub itself, none inline")
 s, loc, _, ck = req("POST", "/login", {"user": "admin", "password": "admin"})
 ok(s == 303 and ck.startswith("mhadmin="), "signs in with the default password")
 s, loc, d, _ = req("GET", "/users", cookie=ck)
