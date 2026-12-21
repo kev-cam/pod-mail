@@ -8,10 +8,11 @@
 #
 # Run it as the ordinary user the hub belongs to (not root, not through su:
 # log in as that user, e.g. over ssh). --start starts (or restarts) the
-# services; --admin NAME also starts them, makes NAME an admin and asks for
-# its mail password, creating the mail user if needed. SITE_DIR is created
-# if missing. A first install is therefore just:
-#   deploy/install.sh ~/mailhub-site --admin NAME
+# services and, while no admin can sign in, prints a one-time link to set
+# the first admin up in the browser. --admin NAME does it on the command
+# line instead: makes NAME an admin and asks for its mail password. SITE_DIR
+# is created if missing. A first install is therefore just:
+#   deploy/install.sh ~/mailhub-site --start
 #
 # SITE_DIR holds the site's configuration and is mounted as /etc/mailhub:
 #   users        passwd-file of mail users (see README); may start empty
@@ -43,7 +44,7 @@
 # For the services to run without a login session: loginctl enable-linger.
 set -eu
 HERE=$(cd "$(dirname "$0")/.." && pwd)
-usage() { sed -n '2,43p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,44p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 [ $# -ge 1 ] || usage
 case "$1" in -*) usage;; esac
 mkdir -p "$1"
@@ -88,8 +89,8 @@ fi
 mkdir -p "$SITE/accounts.d"
 [ -f "$SITE/admin.toml" ] || cat > "$SITE/admin.toml" <<'EOF'
 # Mail users who may sign in to the admin web interface, with their mail
-# password. Set the first one's password from the command line:
-#   podman exec -it mailhub-admin mailhub-admin passwd NAME
+# password. The first one is set up in the browser, with the link
+# deploy/install.sh prints.
 admins = []
 EOF
 # Dovecot's auth process, the sidecar (uid 5000) and the fetcher (uid 5001)
@@ -344,8 +345,17 @@ if [ -n "$ADMIN_NAME" ]; then
 fi
 if [ -n "$ADMIN" ]; then
   echo "== admin UI: http://$ADMIN/  (from another machine: ssh -L ${ADMIN##*:}:$ADMIN $ME@$(hostname))"
-  grep -Eq '^admins = \[ *\]' "$SITE/admin.toml" && \
-    echo "   no admins yet: run again with --admin NAME"
+  if [ "$START" = --start ]; then
+    # while no admin can sign in, the admin service keeps a one-time key
+    for i in $(seq 15); do
+      [ "$(podman inspect -f '{{.State.Running}}' $N-admin 2>/dev/null)" = true ] && break; sleep 1
+    done
+    sleep 2
+    if [ -s "$SITE/.setup-token" ]; then
+      echo "== no admin yet: set one up in the browser (the link works once):"
+      echo "   http://$ADMIN/setup?token=$(cat "$SITE/.setup-token")"
+    fi
+  fi
 fi
 if [ -n "$DESKTOP" ]; then
   echo "== Thunderbird: xpra attach ssh://tb@${DESKTOP%:*}:${DESKTOP##*:}/   (keys: Desktop keys in the admin UI)"

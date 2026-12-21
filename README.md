@@ -132,7 +132,12 @@ directory read-write and a secrets volume that the fetcher mounts read-only.
   failures from one address within ten minutes lock that address out for
   up to ten minutes.
   Forms carry a CSRF token and cross-site posts are refused.
-- The first admin's password is set on the command line:
+- The first admin is set up in the browser. While no admin can sign in, the
+  service keeps a one-time key (`SITE/.setup-token`, mode 600) and serves
+  `/setup?token=KEY`, where the admin's name (one listed in `admin.toml`, or
+  any name, then added there) and password are chosen; it signs straight
+  in, and the key is removed. `deploy/install.sh` prints the link, and the
+  service logs it. The command line still works:
   `podman exec -it mailhub-admin mailhub-admin passwd NAME`.
 - It is plain HTTP for now: keep it on 127.0.0.1 (the default) and use
   `ssh -L 10180:127.0.0.1:10180 <host>` until the HTTPS front door (step 3).
@@ -170,15 +175,15 @@ from anywhere with an Xpra client over ssh:
 
 ## Deploy
 
-    deploy/install.sh ~/mailhub-site --admin NAME     # first install
-    deploy/install.sh ~/mailhub-site --start          # after a git pull
+    deploy/install.sh ~/mailhub-site --start          # first install, and after a git pull
 
 Run it as the ordinary user the hub belongs to, logged in as that user
 (ssh, or `machinectl shell NAME@`; `su`/`sudo` give no systemd user session),
 never as root. It checks for Podman 4.4+, subordinate uids in /etc/subuid
-and a user session, and turns on linger (or says how). `--admin NAME`
-starts the services, adds NAME to `admin.toml` and asks for its mail
-password (creating the mail user); then open http://127.0.0.1:10180/.
+and a user session, and turns on linger (or says how). On a first install
+it prints a one-time link to http://127.0.0.1:10180/setup where the first
+admin is set up in the browser. (`--admin NAME` does that on the command
+line instead: adds NAME to `admin.toml` and asks for its mail password.)
 
 It builds the images and installs them as rootless Podman Quadlet services of
 the current user (`systemctl --user`) on a private network `mailhub`:
@@ -232,6 +237,17 @@ an account and a user, the command-line `passwd`, desktop keys (fingerprints
 as ssh-keygen gives them, duplicates, private keys, options, short RSA and
 bad data refused, comments escaped, removal remembered), and no password in any
 log or site file.
+
+    bash test/run-setup.sh        # first admin in the browser
+
+Two hubs: one whose `admin.toml` names an admin with no password, one with
+none listed. Checks: the one-time key (mode 600, in the log, pointed to by
+the sign-in page), the page refused without it, with a wrong one and
+cross-site, only a listed name accepted (or, with none listed, a valid name
+added to `admin.toml` with the rest of the file kept), short passwords
+refused, signed in at once, the mail login working, the key gone and the
+link dead after use (a used key cannot reset the password), no password in
+the log, and no key made when an admin exists.
 
     bash test/run-desktop.sh      # Thunderbird over Xpra/ssh
 

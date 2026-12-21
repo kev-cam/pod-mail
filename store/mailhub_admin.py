@@ -21,8 +21,13 @@ Sign-in is with a mail user's own password (checked by IMAP LOGIN against
 the store); only the users listed in /etc/mailhub/admin.toml (`admins =
 [...]`) get in. Accounts defined in fetch.toml are shown but not edited.
 
-The first admin's password is set from the command line, inside the
-container:   mailhub-admin passwd NAME      (asks, or reads it from stdin)
+The first admin is set up in the browser: while no admin can sign in (no
+name in admin.toml is a mail user with a password), the server keeps a
+one-time key in /etc/mailhub/.setup-token and serves /setup?token=KEY,
+where the first admin picks a name (one listed in admin.toml, or any name
+when none is) and a password. deploy/install.sh prints that link, and the
+server logs it. The key is removed once it has been used. From the command
+line instead:   mailhub-admin passwd NAME   (asks, or reads it from stdin)
 
 It speaks plain HTTP: publish it on 127.0.0.1 only (deploy/install.sh does)
 and reach it through ssh -L or, later, the HTTPS front door.
@@ -77,6 +82,7 @@ class Site:
         self.accounts_dir = os.path.join(root, "accounts.d")
         self.secrets = secrets_dir
         self.lockfile = os.path.join(root, ".admin.lock")
+        self.setup_path = os.path.join(root, ".setup-token")
         self.keys_dir = os.path.join(root, "desktop-keys")
         self.keys_path = os.path.join(self.keys_dir, "authorized_keys")
         self.removed_path = os.path.join(self.keys_dir, "removed")
@@ -212,6 +218,58 @@ class Site:
                 os.unlink(self.secret_path(name))
             except FileNotFoundError:
                 pass
+
+    # --- first admin (setup)
+    def setup_needed(self):
+        """True while no admin can sign in: no name in admin.toml is a mail user."""
+        admins = {a.lower() for a in self.admin_cfg().get("admins", [])}
+        return not (admins & set(self.users()))
+
+    def setup_token(self, create=True):
+        try:
+            with open(self.setup_path, encoding="ascii") as f:
+                tok = f.read().strip()
+            if tok:
+                return tok
+        except FileNotFoundError:
+            pass
+        if not create:
+            return None
+        tok = secrets.token_urlsafe(24)
+        self.write_atomic(self.setup_path, tok + "\n", mode=0o600)
+        return tok
+
+    def drop_setup_token(self):
+        try:
+            os.unlink(self.setup_path)
+        except FileNotFoundError:
+            pass
+
+    def add_admin(self, name):
+        """Add name to the admins list in admin.toml (its one-line admins = [...],
+        or a new line)."""
+        path = os.path.join(self.root, "admin.toml")
+        admins = [a.lower() for a in self.admin_cfg().get("admins", [])]
+        if name in admins:
+            return
+        admins.append(name)
+        line = "admins = [" + ", ".join(json.dumps(a) for a in admins) + "]"
+        text = "".join(self._lines_keep(path))
+        new, n = re.subn(r"(?m)^admins\s*=\s*\[[^\]\n]*\]\s*$", line, text, count=1)
+        if not n:
+            if re.search(r"(?m)^admins\s*=", text):
+                raise ValueError("admin.toml has an admins list over several lines: add the name there")
+            new = line + "\n" + text
+        tomllib.loads(new)          # still valid
+        self.write_atomic(path, new)
+
+    @staticmethod
+    def _lines_keep(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                return f.readlines()
+        except FileNotFoundError:
+            return []
 
     # --- desktop keys
     @staticmethod
@@ -543,6 +601,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         sid, sess = self.session()
         if path == "/login":
             return self.login_page()
+        if path == "/setup":
+            return self.first_admin_page(self.query().get("token", ""))
         if not sess:
             return self.redirect("/login")
         if path == "/":
@@ -567,6 +627,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send(413, str(e), "text/plain")
         if path == "/login":
             return self.login(f)
+        if path == "/setup":
+            return self.first_admin_save(f)
         sid, sess = self.session()
         if not sess:
             return self.redirect("/login")
@@ -589,8 +651,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     # --- sign in
     def login_page(self, msg=None, code=200):
-        if not self.app.admins():
-            msg = msg or ("err", "No admins yet: list mail users in admin.toml as admins = [\"name\"].")
+        if self.app.site.setup_needed():
+            self.app.site.setup_token()          # (made if missing)
+            msg = msg or ("err", "No admin can sign in yet. Open the setup link that deploy/install.sh "
+                                 "printed (it is also in the admin service's log).")
         self.page("Sign in", """<h1>Sign in</h1><form method=post action="/login"><fieldset>
 <label><span>Mail user</span><input type=text name=user autofocus autocomplete=username></label>
 <label><span>Password</span><input type=password name=password autocomplete=current-password></label>
@@ -620,6 +684,69 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.app.secure_cookie:
             cookie += "; Secure"
         self.redirect("/users", [("Set-Cookie", cookie)])
+
+    # --- first admin
+    def _setup_token_ok(self, tok):
+        real = self.app.site.setup_token(create=False)
+        return bool(real and tok and secrets.compare_digest(tok, real))
+
+    def first_admin_page(self, tok, msg=None, code=200):
+        site = self.app.site
+        if not site.setup_needed():
+            return self.redirect("/login")
+        if not self._setup_token_ok(tok):
+            return self.page("Set up", "<h1>Set up</h1><p>This setup link is not valid (or was used). "
+                             "deploy/install.sh prints the current one.</p>", code=403)
+        listed = self.app.admins()
+        if listed:
+            opts = "".join(f"<option>{esc(a)}</option>" for a in listed)
+            name_f = f"<label><span>Admin</span><select name=user>{opts}</select></label>"
+        else:
+            name_f = ('<label><span>Admin name</span><input type=text name=user required autofocus '
+                      'pattern="[a-z0-9][a-z0-9._\\-]{0,63}" autocomplete=username></label>')
+        self.page("Set up", f"""<h1>Set up the first admin</h1>
+<p>Nobody can sign in to this hub's admin pages yet. Pick the admin's name and password: the name becomes
+a mail user (a mail login, never a system account), and signs in here with this password.</p>
+<form method=post action="/setup"><fieldset><input type=hidden name=token value="{esc(tok)}">
+{name_f}
+<label><span>Password</span><input type=password name=password autocomplete=new-password required minlength={MIN_PASSWORD}></label>
+<label><span>Again</span><input type=password name=password2 autocomplete=new-password required></label>
+<button>Set up</button></fieldset></form>
+<p class=muted>This link works once.</p>""", msg=msg, code=code)
+
+    def first_admin_save(self, f):
+        ip = self.client_address[0]
+        site, tok = self.app.site, f.get("token", "")
+        if self.app.sessions.throttled(ip):
+            return self.send(429, "too many tries; wait ten minutes", "text/plain")
+        if not self._setup_token_ok(tok):
+            self.app.sessions.failed(ip)
+            time.sleep(1)
+            return self.first_admin_page(tok)
+        name = f.get("user", "").strip().lower()
+        try:
+            with site.lock():
+                if not site.setup_needed():
+                    return self.redirect("/login")
+                listed = self.app.admins()
+                if listed and name not in listed:
+                    raise ValueError(f"{name or 'that'} is not listed in admin.toml")
+                if not USER_RE.match(name):
+                    raise ValueError("names are lower-case letters, digits, '.', '_' and '-'")
+                pw = self._checked_password(f)
+                if not listed:
+                    site.add_admin(name)
+            site.set_password(name, hash_password(pw))
+        except (ValueError, RuntimeError, OSError) as e:
+            return self.first_admin_page(tok, ("err", str(e)), 400)
+        site.drop_setup_token()
+        log.info("first admin %s set up from %s", name, ip)
+        sid = self.app.sessions.new(name)
+        cookie = f"mhadmin={sid}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_SECONDS}"
+        if self.app.secure_cookie:
+            cookie += "; Secure"
+        q = urllib.parse.urlencode({"k": "ok", "m": f"Welcome, {name}: you are this hub's admin."})
+        self.redirect(f"/users?{q}", [("Set-Cookie", cookie)])
 
     def logout(self, sid):
         self.app.sessions.drop(sid)
@@ -969,6 +1096,10 @@ def main():
                       bool(cfg.get("secure_cookie", False)))
     srv = http.server.ThreadingHTTPServer((host or "0.0.0.0", int(port)), Handler)
     log.info("listening on %s; admins: %s", listen, ", ".join(Handler.app.admins()) or "(none yet)")
+    if site.setup_needed():
+        log.info("no admin can sign in yet: set one up at /setup?token=%s", site.setup_token())
+    else:
+        site.drop_setup_token()
     srv.serve_forever()
 
 
