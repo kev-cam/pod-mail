@@ -163,6 +163,9 @@ from anywhere with an Xpra client over ssh:
 - Thunderbird is started again when it is closed. Its profile and the ssh
   host keys are kept in volumes. In Thunderbird the hub is IMAP server
   `store`, port 143, no encryption, with your mail login.
+- Firefox ESR is the session's browser: links, and web sign-ins such as
+  Gmail's OAuth, open as another window of the session (`xdg-open`, the
+  `mimeapps.list` defaults, `BROWSER`).
 - Xpra comes from xpra.org's repository (Debian 13 does not package it).
 
 ## Deploy

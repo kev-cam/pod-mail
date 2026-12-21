@@ -18,7 +18,7 @@ rm -rf /home/tb/.xpra/* /run/user/1000/xpra
 (
   while :; do
     rm -f /tmp/.X100-lock /tmp/.X11-unix/X100
-    runuser -u tb -- env HOME=/home/tb USER=tb XDG_RUNTIME_DIR=/run/user/1000 \
+    runuser -u tb -- env HOME=/home/tb USER=tb XDG_RUNTIME_DIR=/run/user/1000 BROWSER=firefox-esr \
       xpra start :100 --daemon=no --start-child=mailhub-thunderbird --exit-with-children=no \
         --html=off ${MAILHUB_XPRA_OPTS:-} || true
     echo "mailhub-desktop: xpra session ended; starting it again in 5 s" >&2

@@ -1,8 +1,9 @@
 # mailhub desktop: Thunderbird in an Xpra session, reached with Xpra over ssh.
 # Logins are by ssh key only, for the one user "tb"; the keys are read from
-# /etc/mailhub-ssh/authorized_keys, the host user's own authorized_keys file
-# mounted read-only, at every login (so adding or removing a key on the host
-# takes effect without a restart). The Thunderbird profile is kept in /home/tb.
+# /etc/mailhub-ssh/authorized_keys (the site's desktop-keys directory, managed
+# in the admin UI, mounted read-only) at every login. The Thunderbird profile
+# is kept in /home/tb. Firefox ESR is the browser for links and web sign-ins
+# (Gmail's OAuth, app passwords): it opens as another window of the session.
 FROM docker.io/library/debian:trixie-slim
 # Debian 13 has no xpra package: it comes from xpra.org's own repository.
 RUN apt-get update \
@@ -12,7 +13,7 @@ RUN apt-get update \
       > /etc/apt/sources.list.d/xpra.sources \
  && apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      xpra-server xpra-x11 xpra-codecs xpra-client thunderbird openssh-server xvfb \
+      xpra-server xpra-x11 xpra-codecs xpra-client thunderbird firefox-esr xdg-utils openssh-server xvfb \
       fonts-dejavu-core fonts-liberation2 xauth procps dbus-x11 python3-xdg \
  && apt-get purge -y wget && apt-get autoremove -y \
  && rm -rf /var/lib/apt/lists/* \
@@ -24,8 +25,9 @@ COPY authorized-keys.sh /usr/local/sbin/mailhub-authorized-keys
 COPY xpra.conf /etc/xpra/conf.d/99-mailhub.conf
 COPY entrypoint.sh /usr/local/bin/mailhub-desktop
 COPY thunderbird.sh /usr/local/bin/mailhub-thunderbird
+COPY mimeapps.list /etc/xdg/mimeapps.list
 RUN chmod 755 /usr/local/sbin/mailhub-authorized-keys /usr/local/bin/mailhub-desktop /usr/local/bin/mailhub-thunderbird \
- && chmod 644 /etc/ssh/sshd_config /etc/xpra/conf.d/99-mailhub.conf
+ && chmod 644 /etc/ssh/sshd_config /etc/xpra/conf.d/99-mailhub.conf /etc/xdg/mimeapps.list
 EXPOSE 22
 VOLUME ["/home/tb", "/etc/ssh/keys"]
 ENTRYPOINT ["/usr/local/bin/mailhub-desktop"]

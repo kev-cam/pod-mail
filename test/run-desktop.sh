@@ -59,6 +59,12 @@ tb_running() { as key tb 'pgrep -x thunderbird || pgrep -f /usr/lib/thunderbird/
 
 wait_for 40 tb_running && ok "ssh with the mounted key; Thunderbird running in the session" || bad "key login / Thunderbird"
 as key tb 'xpra list' 2>/dev/null | grep -q 'LIVE session at :100' && ok "Xpra session :100 is live" || bad "xpra list"
+as key tb 'xdg-mime query default x-scheme-handler/https' 2>/dev/null | grep -q '^firefox-esr.desktop$' \
+  && ok "web links go to Firefox ESR" || bad "default browser: $(as key tb 'xdg-mime query default x-scheme-handler/https' 2>&1)"
+as key tb 'DISPLAY=:100 xdg-open https://accounts.google.com/ >/dev/null 2>&1 &' 2>/dev/null
+ff_running() { as key tb 'pgrep -f firefox-esr' >/dev/null 2>&1; }
+wait_for 30 ff_running && ok "a link opens Firefox in the session" || bad "xdg-open did not start Firefox"
+as key tb 'pkill -f firefox-esr' >/dev/null 2>&1
 
 as other tb true 2>/dev/null && bad "a key not in authorized_keys got in" || ok "a key not in authorized_keys is refused"
 as key root true 2>/dev/null && bad "root login" || ok "root cannot sign in, even with the key"
