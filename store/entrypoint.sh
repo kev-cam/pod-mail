@@ -7,6 +7,12 @@ if [ "${1:-}" = peersync ]; then
   shift
   exec /usr/local/bin/mailhub-peersync "$@"
 fi
+# Admin mode: the web interface for users and outside accounts.
+if [ "${1:-}" = admin ]; then
+  shift
+  [ $# -gt 0 ] || set -- serve
+  exec /usr/local/bin/mailhub-admin "$@"
+fi
 mkdir -p /srv/mail /etc/mailhub/sieve /run/dovecot
 chown vmail:vmail /srv/mail
 [ -f /etc/mailhub/users ] || { echo "mailhub-store: /etc/mailhub/users missing" >&2; exit 1; }

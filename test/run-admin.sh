@@ -1,0 +1,222 @@
+#!/bin/bash
+# Admin web interface test: a store, the admin UI and the fetcher sharing a
+# site directory, plus a fake outside IMAP server. Users and an outside
+# account are added through the web forms and mail must flow to the new
+# user. Everything is removed afterwards (KEEP=1 leaves it running).
+set -u
+HERE=$(cd "$(dirname "$0")/.." && pwd)
+NET=mailhub-admin
+P=mha
+KEEP=${KEEP:-0}
+
+cleanup() {
+  podman rm -f -t 2 $P-fetch $P-admin $P-store $P-upstream >/dev/null 2>&1
+  podman volume rm -f $P-mail $P-state $P-secrets >/dev/null 2>&1
+  podman network rm -f $NET >/dev/null 2>&1
+  [ -n "${T:-}" ] && rm -rf "$T"
+}
+
+echo "== build"
+podman build -q -t localhost/mailhub-store:dev "$HERE/store" >/dev/null || exit 1
+podman build -q -t localhost/mailhub-fetch:dev "$HERE/fetcher" >/dev/null || exit 1
+cleanup
+T=$(mktemp -d); chmod 755 "$T"
+[ "$KEEP" = 1 ] || trap cleanup EXIT
+
+rnd() { head -c 18 /dev/urandom | base64 | tr -d '/+='; }
+export ADMIN_PW=$(rnd) SIM_PW=$(rnd) ALICE_PW=$(rnd) BOB_PW=$(rnd) BOB_PW2=$(rnd) CAROL_PW=$(rnd)
+mkdir -p "$T/up" "$T/hub"
+echo "alice:{PLAIN}$ALICE_PW:5000:5000::/srv/mail/alice::" > "$T/up/users"
+printf 'kc:{PLAIN}%s:5000:5000::/srv/mail/kc::\nsim:{PLAIN}%s:5000:5000::/srv/mail/sim::\n' \
+  "$ADMIN_PW" "$SIM_PW" > "$T/hub/users"
+cat > "$T/hub/admin.toml" <<EOF
+admins = ["kc"]
+store_host = "$P-store"
+EOF
+cat > "$T/hub/fetch.toml" <<EOF
+[store]
+lmtp_host = "$P-store"
+[state]
+path = "/state/fetch.sqlite"
+[events]
+log = "/state/events.jsonl"
+EOF
+chmod 644 "$T/hub/"*
+
+echo "== start"
+podman network create $NET >/dev/null
+for v in mail state secrets; do podman volume create $P-$v >/dev/null; done
+podman run -d --name $P-upstream --network $NET -v "$T/up:/etc/mailhub:z" localhost/mailhub-store:dev >/dev/null
+podman run -d --name $P-store --network $NET -v "$T/hub:/etc/mailhub:z" -v $P-mail:/srv/mail \
+  -p 127.0.0.1:10145:143 localhost/mailhub-store:dev >/dev/null
+podman run -d --name $P-admin --network $NET -v "$T/hub:/etc/mailhub:z" \
+  -v $P-secrets:/var/lib/mailhub/secrets -p 127.0.0.1:10180:8080 localhost/mailhub-store:dev admin >/dev/null
+podman run -d --name $P-fetch --network $NET -v "$T/hub:/etc/mailhub:ro,z" -v $P-state:/state:U \
+  -v $P-secrets:/var/lib/mailhub/secrets:ro localhost/mailhub-fetch:dev >/dev/null
+sleep 3
+
+up_msg() { # id subject
+  printf 'Return-Path: <sender@outside.test>\r\nFrom: Outside <sender@outside.test>\r\nTo: alice@outside.test\r\nSubject: %s\r\nMessage-ID: <%s@outside.test>\r\nDate: %s\r\n\r\nbody of %s\r\n' \
+    "$2" "$1" "$(date -R)" "$1" | podman exec -i $P-upstream doveadm save -u alice
+}
+up_msg a1 "waiting before the account exists"
+export P T
+
+python3 - <<'PY'
+import http.client, os, re, subprocess, sys, time, urllib.parse, imaplib
+P, T = os.environ["P"], os.environ["T"]
+fail = 0
+def ok(c, what):
+    global fail
+    print(("PASS  " if c else "FAIL  ") + what)
+    if not c:
+        fail = 1
+
+class Web:
+    def __init__(self):
+        self.cookie = None
+    def req(self, method, path, form=None, headers=None):
+        c = http.client.HTTPConnection("127.0.0.1", 10180, timeout=30)
+        h = dict(headers or {})
+        if self.cookie:
+            h["Cookie"] = self.cookie
+        body = None
+        if form is not None:
+            body = urllib.parse.urlencode(form)
+            h["Content-Type"] = "application/x-www-form-urlencoded"
+        c.request(method, path, body, h)
+        r = c.getresponse()
+        data = r.read().decode()
+        sc = r.getheader("Set-Cookie")
+        if sc:
+            v = sc.split(";", 1)[0]
+            self.cookie = None if v.endswith("=") else v
+        return r.status, r.getheader("Location", ""), data
+    def csrf(self):
+        s, _, d = self.req("GET", "/users")
+        m = re.search(r'name=csrf value="([^"]+)"', d)
+        return m.group(1) if m else ""
+    def post(self, path, form, follow=True):
+        form = dict(form, csrf=self.csrf())
+        s, loc, d = self.req("POST", path, form)
+        if follow and s == 303:
+            s, loc2, d = self.req("GET", loc)
+        return s, loc, d
+
+def imap_ok(user, pw):
+    try:
+        m = imaplib.IMAP4("127.0.0.1", 10145, timeout=10); m.login(user, pw); m.logout(); return True
+    except Exception:
+        return False
+
+def count(user, box="INBOX"):
+    r = subprocess.run(["podman", "exec", f"{P}-store", "doveadm", "-f", "flow", "mailbox", "status",
+                        "-u", user, "messages", box], capture_output=True, text=True)
+    m = re.search(r"messages=(\d+)", r.stdout)
+    return int(m.group(1)) if m else None
+
+def wait(pred, secs):
+    end = time.time() + secs
+    while time.time() < end:
+        if pred():
+            return True
+        time.sleep(0.5)
+    return False
+
+def users_file():
+    return open(os.path.join(T, "hub", "users")).read()
+
+w = Web()
+s, loc, _ = w.req("GET", "/users")
+ok(s == 303 and loc == "/login", "signed out: /users sends to the sign-in page")
+s, _, _ = w.req("POST", "/login", {"user": "kc", "password": "wrong-password"})
+ok(s == 403 and w.cookie is None, "wrong password refused")
+s, _, _ = w.req("POST", "/login", {"user": "sim", "password": os.environ["SIM_PW"]})
+ok(s == 403 and w.cookie is None, "a mail user who is not an admin is refused")
+s, loc, _ = w.req("POST", "/login", {"user": "kc", "password": os.environ["ADMIN_PW"]})
+ok(s == 303 and w.cookie, "admin signs in with the mail password")
+
+s, _, _ = w.req("POST", "/users/add", {"user": "x1", "password": "a" * 12, "password2": "a" * 12})
+ok(s == 403 and "x1" not in users_file(), "a form without the CSRF token is refused")
+s, _, _ = w.req("POST", "/users/add", {"csrf": w.csrf(), "user": "x2", "password": "a" * 12,
+                                        "password2": "a" * 12}, {"Origin": "http://evil.example"})
+ok(s == 403 and "x2" not in users_file(), "a cross-site form is refused")
+
+bob, bob2 = os.environ["BOB_PW"], os.environ["BOB_PW2"]
+s, _, d = w.post("/users/add", {"user": "bob", "password": bob, "password2": bob})
+ok("Added bob" in d and re.search(r"^bob:\{SHA512-CRYPT\}\$6\$", users_file(), re.M), "user added with a SHA512-CRYPT hash")
+ok(imap_ok("bob", bob), "the new user can sign in over IMAP at once")
+s, _, d = w.post("/users/add", {"user": "Bad<name>", "password": bob, "password2": bob})
+ok("lower-case letters" in d, "an invalid user name is refused")
+s, _, d = w.post("/users/add", {"user": "shorty", "password": "short", "password2": "short"})
+ok("at least" in d and "shorty" not in users_file(), "a short password is refused")
+s, _, d = w.post("/users/passwd", {"user": "bob", "password": bob2, "password2": bob2})
+ok("changed" in d and imap_ok("bob", bob2) and not imap_ok("bob", bob), "password changed: new works, old does not")
+
+alice = os.environ["ALICE_PW"]
+acct = {"new": "1", "name": "alice-up", "host": f"{P}-upstream", "tls": "none", "port": "",
+        "username": "alice", "password": "", "folders": "INBOX", "deliver": "bob", "after": "keep",
+        "initial": "all", "idle": "yes", "poll_seconds": "300", "enabled": "yes", "tls_verify": "yes"}
+s, _, d = w.post("/accounts/save", dict(acct, action="test", password="not-it"))
+ok("Sign-in failed" in d, "Test sign-in reports a wrong password")
+s, _, d = w.post("/accounts/save", dict(acct, action="test", password=alice))
+m = re.search(r"Signed in\. Folders: ([^<]*)", d)
+ok(m and "INBOX" in m.group(1).split(", ") and "Not found" not in d, "Test sign-in lists the folders")
+s, _, d = w.post("/accounts/save", dict(acct, action="save"))
+ok("needs its password" in d, "a new account without a password is refused")
+s, _, d = w.post("/accounts/save", dict(acct, action="save", password=alice))
+ok("Saved alice-up" in d, "account saved")
+ok(wait(lambda: count("bob") == 1, 25), "fetcher reloaded and imported the waiting mail for bob")
+st = subprocess.run(["podman", "exec", f"{P}-fetch", "stat", "-c", "%a %u", "/var/lib/mailhub/secrets/alice-up"],
+                    capture_output=True, text=True).stdout.strip()
+ok(st == "400 5001", f"password file is 0400 and the fetcher's ({st})")
+s, _, d = w.post("/accounts/save", dict(acct, action="save", password=alice))
+ok("already exists" in d, "adding a second account with the same name is refused")
+
+subprocess.run(f"printf 'Subject: pushed\\r\\nMessage-ID: <a2@outside.test>\\r\\n\\r\\nx\\r\\n' | podman exec -i {P}-upstream doveadm save -u alice", shell=True)
+ok(wait(lambda: count("bob") == 2, 20), "new outside mail pushed to bob")
+
+s, _, d = w.post("/accounts/save", dict(acct, new="", action="test", password=""))
+ok("Signed in." in d, "Test sign-in works with the stored password")
+off = dict(acct, new="", action="save", password="")
+off.pop("enabled")
+s, _, d = w.post("/accounts/save", off)
+ok("Saved alice-up" in d and "enabled = false" in open(os.path.join(T, "hub", "accounts.d", "alice-up.toml")).read(),
+   "account switched off, stored password kept")
+time.sleep(6)
+subprocess.run(f"printf 'Subject: while off\\r\\nMessage-ID: <a3@outside.test>\\r\\n\\r\\nx\\r\\n' | podman exec -i {P}-upstream doveadm save -u alice", shell=True)
+time.sleep(6)
+ok(count("bob") == 2, "a switched-off account fetches nothing")
+
+s, _, d = w.post("/users/delete", {"user": "bob", "confirm": "yes"})
+ok("change them first" in d and "bob:" in users_file(), "a user that an account delivers to cannot be deleted")
+s, _, d = w.post("/users/delete", {"user": "kc", "confirm": "yes"})
+ok("signed in as" in d, "the signed-in admin cannot delete themselves")
+s, _, d = w.post("/accounts/delete", {"name": "alice-up", "confirm": "yes"})
+gone = not os.path.exists(os.path.join(T, "hub", "accounts.d", "alice-up.toml"))
+sec = subprocess.run(["podman", "exec", f"{P}-fetch", "ls", "/var/lib/mailhub/secrets"], capture_output=True, text=True).stdout
+ok("Deleted alice-up" in d and gone and "alice-up" not in sec, "account deleted with its password")
+s, _, d = w.post("/users/delete", {"user": "bob", "confirm": "yes"})
+ok("Deleted bob" in d and "bob:" not in users_file() and not imap_ok("bob", bob2), "user deleted, login gone")
+
+r = subprocess.run(["podman", "exec", "-i", f"{P}-admin", "mailhub-admin", "passwd", "carol", "--stdin"],
+                   input=os.environ["CAROL_PW"] + "\n", capture_output=True, text=True)
+ok(r.returncode == 0 and imap_ok("carol", os.environ["CAROL_PW"]), "command line: passwd adds a user")
+
+logs = "".join(subprocess.run(["podman", "logs", f"{P}-{c}"], capture_output=True, text=True).stdout +
+               subprocess.run(["podman", "logs", f"{P}-{c}"], capture_output=True, text=True).stderr
+               for c in ("admin", "fetch", "store"))
+files = subprocess.run(["grep", "-rl", "-e", alice, "-e", bob2, os.path.join(T, "hub")], capture_output=True, text=True).stdout
+ok(alice not in logs and bob2 not in logs and not files, "no password in the logs or the site files")
+
+s, _, _ = w.post("/logout", {})
+s, loc, _ = w.req("GET", "/users")
+ok(loc == "/login", "signed out")
+fl = subprocess.run(["podman", "logs", f"{P}-fetch"], capture_output=True, text=True).stderr
+ok(fl.count("configuration changed; restarting") >= 3, "fetcher restarted on each account change")
+print("ALL PASS" if not fail else "SOME FAILED")
+sys.exit(fail)
+PY
+rc=$?
+[ $rc = 0 ] || { echo "== admin log"; podman logs $P-admin 2>&1 | tail -15; echo "== fetch log"; podman logs $P-fetch 2>&1 | tail -15; }
+exit $rc

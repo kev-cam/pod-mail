@@ -276,8 +276,9 @@ class FolderWorker(threading.Thread):
                   f"X-Mailhub-Recipient: {rcpt}\r\n"
                   f"X-Mailhub-Source: {source}\r\n").encode()
         sender = email.utils.parseaddr(headers.get("Return-Path", ""))[1]
-        lmtp_deliver(hub.store, user, sender, prefix + raw)
-        hub.state.record(user, msgid, self.name_, self.folder, uidvalidity, uid)
+        with hub.deliver_lock:     # a config reload waits for this pair to finish
+            lmtp_deliver(hub.store, user, sender, prefix + raw)
+            hub.state.record(user, msgid, self.name_, self.folder, uidvalidity, uid)
         log.info("%s: UID %d -> %s (%s)", self.name, uid, user, rcpt or "fixed")
         hub.events.emit({
             "event": "delivered", "time": time.time(), "account": self.name_, "folder": self.folder,
@@ -338,6 +339,7 @@ class Hub:
         self.dedupe = cfg.get("dedupe", True)
         self.once = once
         self.failed = False
+        self.deliver_lock = threading.Lock()
         self.workers = []
         for a in cfg.get("account", []):
             if a.get("enabled", True) is False:
@@ -345,7 +347,11 @@ class Hub:
             for folder in a.get("folders", ["INBOX"]):
                 self.workers.append(FolderWorker(self, a, folder))
 
-    def run(self):
+    def run(self, reload_check=None):
+        """Run the workers. Without --once, reload_check() is called every few
+        seconds; when it returns True the process re-executes itself with the
+        new configuration (the workers may be parked in IDLE for minutes, so
+        a fresh process is the quickest clean restart)."""
         # As a container's PID 1, SIGTERM is ignored unless handled. Progress is
         # committed after every message, so stopping at any point is safe.
         def on_term(signum, frame):
@@ -354,9 +360,18 @@ class Hub:
         for w in self.workers:
             w.start()
         try:
-            for w in self.workers:
-                while w.is_alive():
-                    w.join(1)
+            if self.once:
+                for w in self.workers:
+                    while w.is_alive():
+                        w.join(1)
+            else:
+                while True:
+                    time.sleep(RELOAD_SECONDS)
+                    if reload_check and reload_check():
+                        self.deliver_lock.acquire()     # held until exec
+                        log.info("configuration changed; restarting")
+                        logging.shutdown()
+                        os.execv(sys.executable, [sys.executable] + sys.argv)
         except KeyboardInterrupt:
             for w in self.workers:
                 w.stop.set()
@@ -396,14 +411,86 @@ def main():
     args = ap.parse_args()
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
-    with open(args.config, "rb") as f:
-        cfg = tomllib.load(f)
-    problems = check(cfg)
+    try:
+        cfg = load_config(args.config)
+        problems = check(cfg)
+    except (OSError, tomllib.TOMLDecodeError) as e:
+        cfg, problems = None, [str(e)]
     if problems or args.check:
         for p in problems:
             print("config:", p, file=sys.stderr)
         sys.exit(1 if problems else 0)
-    sys.exit(Hub(cfg, once=args.once).run())
+    seen = [config_signature(args.config, cfg)]
+
+    def changed():
+        try:
+            new = load_config(args.config)
+        except (OSError, tomllib.TOMLDecodeError) as e:
+            new = None
+            err = [str(e)]
+        sig = config_signature(args.config, new)
+        if sig == seen[0]:
+            return False
+        seen[0] = sig
+        err = check(new) if new is not None else err
+        if err:     # keep running the old configuration until it is fixed
+            for p in err:
+                log.error("new configuration refused: %s", p)
+            return False
+        return True
+
+    if not cfg.get("account") and not args.once:
+        log.info("no accounts yet; waiting for %s or %s", args.config, accounts_dir(args.config, cfg))
+    sys.exit(Hub(cfg, once=args.once).run(changed))
+
+
+RELOAD_SECONDS = 3
+
+
+def accounts_dir(path, cfg):
+    return (cfg or {}).get("accounts_dir") or os.path.join(os.path.dirname(path) or ".", "accounts.d")
+
+
+def load_config(path):
+    """fetch.toml (optional when accounts.d has accounts) plus accounts.d/*.toml,
+    each holding [[account]] blocks; mailhub-admin writes the latter."""
+    try:
+        with open(path, "rb") as f:
+            cfg = tomllib.load(f)
+    except FileNotFoundError:
+        cfg = {}
+    d = accounts_dir(path, cfg)
+    try:
+        names = sorted(n for n in os.listdir(d) if n.endswith(".toml"))
+    except FileNotFoundError:
+        names = []
+    if not names and not cfg and not os.path.isdir(d):
+        raise FileNotFoundError(f"neither {path} nor {d} exists")
+    accts = list(cfg.get("account", []))
+    for n in names:
+        with open(os.path.join(d, n), "rb") as f:
+            accts += tomllib.load(f).get("account", [])
+    cfg["account"] = accts
+    return cfg
+
+
+def config_signature(path, cfg):
+    """What a reload watches: the config files and the accounts' password files."""
+    files = [path]
+    d = accounts_dir(path, cfg)
+    try:
+        files += [os.path.join(d, n) for n in sorted(os.listdir(d)) if n.endswith(".toml")]
+    except FileNotFoundError:
+        pass
+    files += [a.get("password_file", "") for a in (cfg or {}).get("account", [])]
+    sig = []
+    for p in files:
+        try:
+            st = os.stat(p)
+            sig.append((p, st.st_mtime_ns, st.st_size, st.st_ino))
+        except OSError:
+            sig.append((p, None))
+    return sig
 
 
 if __name__ == "__main__":

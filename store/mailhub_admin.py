@@ -1,0 +1,802 @@
+#!/usr/bin/env python3
+"""mailhub admin: a small web interface for mail users and outside accounts.
+
+Runs in the store image (`admin` mode) with the site directory mounted
+read-write at /etc/mailhub. It edits:
+
+  /etc/mailhub/users              mail users (passwd-file; Dovecot rereads it)
+  /etc/mailhub/accounts.d/*.toml  outside IMAP accounts, one per file; the
+                                  fetcher merges them with fetch.toml and
+                                  restarts itself when they change
+  /var/lib/mailhub/secrets/<acct> the accounts' passwords (mode 0400, owned
+                                  by the fetcher's uid), a volume shared with
+                                  the fetcher read-only
+
+Sign-in is with a mail user's own password (checked by IMAP LOGIN against
+the store); only the users listed in /etc/mailhub/admin.toml (`admins =
+[...]`) get in. Accounts defined in fetch.toml are shown but not edited.
+
+The first admin's password is set from the command line, inside the
+container:   mailhub-admin passwd NAME      (asks, or reads it from stdin)
+
+It speaks plain HTTP: publish it on 127.0.0.1 only (deploy/install.sh does)
+and reach it through ssh -L or, later, the HTTPS front door.
+
+Copyright (c) 2026 D. Kevin Cameron. Licensed under GPLv3; see LICENSE.
+"""
+import argparse
+import fcntl
+import getpass
+import html
+import http.server
+import imaplib
+import json
+import logging
+import os
+import re
+import secrets
+import ssl
+import subprocess
+import sys
+import threading
+import time
+import tomllib
+import urllib.parse
+
+log = logging.getLogger("mailhub-admin")
+SITE = os.environ.get("MAILHUB_SITE", "/etc/mailhub")
+SECRETS = os.environ.get("MAILHUB_SECRETS", "/var/lib/mailhub/secrets")
+FETCHER_UID = 5001
+USER_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+ACCT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+HOST_RE = re.compile(r"^[A-Za-z0-9.:_\[\]-]{1,253}$")
+MIN_PASSWORD = 10
+SESSION_SECONDS = 8 * 3600
+
+
+# ---------------------------------------------------------------- site files
+
+class Site:
+    """The site directory: users file, accounts.d, admin.toml, fetch.toml."""
+
+    def __init__(self, root=SITE, secrets_dir=SECRETS):
+        self.root = root
+        self.users_path = os.path.join(root, "users")
+        self.accounts_dir = os.path.join(root, "accounts.d")
+        self.secrets = secrets_dir
+        self.lockfile = os.path.join(root, ".admin.lock")
+
+    # --- locking: one writer at a time (several requests, or the CLI)
+    def lock(self):
+        f = open(self.lockfile, "a")
+        fcntl.flock(f, fcntl.LOCK_EX)
+        return f
+
+    @staticmethod
+    def write_atomic(path, data, mode=0o644, uid=None):
+        tmp = f"{path}.tmp-{os.getpid()}-{threading.get_ident()}"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+        try:
+            os.write(fd, data.encode() if isinstance(data, str) else data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.chmod(tmp, mode)
+        if uid is not None:
+            os.chown(tmp, uid, uid)
+        os.replace(tmp, path)
+
+    # --- admin.toml
+    def admin_cfg(self):
+        try:
+            with open(os.path.join(self.root, "admin.toml"), "rb") as f:
+                return tomllib.load(f)
+        except FileNotFoundError:
+            return {}
+
+    def fetch_cfg(self):
+        try:
+            with open(os.path.join(self.root, "fetch.toml"), "rb") as f:
+                return tomllib.load(f)
+        except FileNotFoundError:
+            return {}
+
+    # --- users
+    def user_lines(self):
+        try:
+            with open(self.users_path, encoding="utf-8") as f:
+                return f.read().splitlines()
+        except FileNotFoundError:
+            return []
+
+    def write_users(self, lines):
+        """Dovecot rereads the passwd-file when its mtime (whole seconds) or
+        size changes, checking at most about once a second. A new password
+        has the same length as the old, so make sure the mtime moves to a new
+        second, and return once Dovecot will have seen it."""
+        try:
+            old = int(os.stat(self.users_path).st_mtime)
+            while int(time.time()) <= old:
+                time.sleep(0.05)
+        except FileNotFoundError:
+            pass
+        self.write_atomic(self.users_path, "\n".join(lines) + ("\n" if lines else ""))
+        time.sleep(1.2)
+
+    def users(self):
+        return [ln.split(":", 1)[0] for ln in self.user_lines()
+                if ln.strip() and not ln.lstrip().startswith("#")]
+
+    def set_password(self, name, hashed):
+        if not USER_RE.match(name):
+            raise ValueError("user names: lower-case letters, digits, . _ - (up to 64)")
+        with self.lock():
+            lines, found = [], False
+            for ln in self.user_lines():
+                if ln.split(":", 1)[0] == name and not ln.lstrip().startswith("#"):
+                    f = ln.split(":")
+                    f[1] = hashed
+                    ln, found = ":".join(f), True
+                lines.append(ln)
+            if not found:
+                lines.append(f"{name}:{hashed}:5000:5000::/srv/mail/{name}::")
+            self.write_users(lines)
+        return not found
+
+    def delete_user(self, name):
+        with self.lock():
+            lines = self.user_lines()
+            keep = [ln for ln in lines if ln.split(":", 1)[0] != name or ln.lstrip().startswith("#")]
+            if len(keep) == len(lines):
+                raise ValueError(f"no user {name}")
+            self.write_users(keep)
+
+    # --- accounts
+    def accounts(self):
+        """[(account dict, source)]: source is 'fetch.toml' or the accounts.d file."""
+        out = [(a, "fetch.toml") for a in self.fetch_cfg().get("account", [])]
+        try:
+            names = sorted(n for n in os.listdir(self.accounts_dir) if n.endswith(".toml"))
+        except FileNotFoundError:
+            names = []
+        for n in names:
+            try:
+                with open(os.path.join(self.accounts_dir, n), "rb") as f:
+                    for a in tomllib.load(f).get("account", []):
+                        out.append((a, n))
+            except (OSError, tomllib.TOMLDecodeError) as e:
+                out.append(({"name": n[:-5], "error": str(e)}, n))
+        return out
+
+    def account(self, name):
+        for a, src in self.accounts():
+            if a.get("name") == name:
+                return a, src
+        return None, None
+
+    def secret_path(self, name):
+        return os.path.join(self.secrets, name)
+
+    def save_account(self, acct, password=None):
+        name = acct["name"]
+        with self.lock():
+            if password:
+                os.makedirs(self.secrets, exist_ok=True)
+                os.chown(self.secrets, FETCHER_UID, FETCHER_UID)
+                os.chmod(self.secrets, 0o700)
+                self.write_atomic(self.secret_path(name), password, mode=0o400, uid=FETCHER_UID)
+            os.makedirs(self.accounts_dir, exist_ok=True)
+            os.chmod(self.accounts_dir, 0o755)
+            self.write_atomic(os.path.join(self.accounts_dir, f"{name}.toml"),
+                              "# written by mailhub-admin\n" + toml_account(acct))
+
+    def delete_account(self, name):
+        with self.lock():
+            os.unlink(os.path.join(self.accounts_dir, f"{name}.toml"))
+            try:
+                os.unlink(self.secret_path(name))
+            except FileNotFoundError:
+                pass
+
+
+def toml_value(v):
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, str):
+        return json.dumps(v)          # a JSON string is a valid TOML basic string
+    if isinstance(v, list):
+        return "[" + ", ".join(toml_value(x) for x in v) + "]"
+    raise TypeError(type(v))
+
+
+ACCOUNT_KEYS = ("name", "enabled", "host", "port", "tls", "tls_verify", "username",
+                "password_file", "folders", "deliver", "after", "initial", "idle", "poll_seconds")
+
+
+def toml_account(a):
+    return "[[account]]\n" + "".join(f"{k} = {toml_value(a[k])}\n" for k in ACCOUNT_KEYS if k in a)
+
+
+# ---------------------------------------------------------------- passwords + IMAP
+
+def hash_password(pw):
+    if "\n" in pw or "\r" in pw:
+        raise ValueError("a password cannot hold a line break")
+    r = subprocess.run(["doveadm", "pw", "-s", "SHA512-CRYPT"], input=f"{pw}\n{pw}\n",
+                       capture_output=True, text=True, timeout=30)
+    out = r.stdout.strip()
+    if r.returncode != 0 or not out.startswith("{SHA512-CRYPT}$6$"):
+        raise RuntimeError("doveadm pw failed: " + r.stderr.strip())
+    return out
+
+
+def imap_login(host, port, user, pw, tls="none", verify=True, list_folders=False, timeout=15):
+    """Log in; return the folder names when asked. Raises on failure."""
+    ctx = ssl.create_default_context()
+    if not verify:
+        ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+    if tls == "ssl":
+        m = imaplib.IMAP4_SSL(host, port, ssl_context=ctx, timeout=timeout)
+    else:
+        m = imaplib.IMAP4(host, port, timeout=timeout)
+        if tls == "starttls":
+            m.starttls(ssl_context=ctx)
+    try:
+        m.login(user, pw)
+        folders = []
+        if list_folders:
+            typ, data = m.list()
+            for d in data or []:
+                if isinstance(d, bytes):
+                    mt = re.match(rb'\((?P<f>[^)]*)\) (?P<d>"[^"]*"|NIL) (?P<n>.+)$', d)
+                    if mt:
+                        n = mt.group("n").decode("utf-8", "replace")
+                        folders.append(n[1:-1] if n.startswith('"') else n)
+        return folders
+    finally:
+        try:
+            m.logout()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------- web
+
+CSS = """
+body{font:15px/1.45 system-ui,sans-serif;margin:0;background:#f6f7f9;color:#1d2330}
+header{background:#1d2330;color:#fff;padding:.6em 1.2em;display:flex;gap:1.5em;align-items:center}
+header a{color:#cfe0ff;text-decoration:none} header a.on{color:#fff;font-weight:600}
+header form{margin-left:auto} main{max-width:62em;margin:1.2em auto;padding:0 1em}
+h1{font-size:1.3em} h2{font-size:1.08em;margin-top:1.6em}
+table{border-collapse:collapse;width:100%;background:#fff}
+th,td{border-bottom:1px solid #e3e6eb;padding:.45em .6em;text-align:left;vertical-align:top}
+th{background:#eef1f5;font-weight:600}
+fieldset{background:#fff;border:1px solid #d9dde3;border-radius:6px;padding:1em}
+label{display:block;margin:.35em 0} label span{display:inline-block;width:11em}
+input[type=text],input[type=password],input[type=number],select{padding:.3em;width:18em}
+button{padding:.35em .9em;cursor:pointer} .inline{display:inline}
+.msg{padding:.6em .9em;border-radius:5px;margin:.8em 0} .ok{background:#e3f6e8} .err{background:#fde7e7}
+.muted{color:#6b7280;font-size:.9em} code{background:#eef1f5;padding:0 .25em}
+"""
+
+
+def esc(v):
+    return html.escape(str(v), quote=True)
+
+
+class Sessions:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.s = {}           # sid -> {user, csrf, until}
+        self.fails = {}       # ip -> [times]
+
+    def new(self, user):
+        sid, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(24)
+        with self.lock:
+            self.s[sid] = {"user": user, "csrf": csrf, "until": time.time() + SESSION_SECONDS}
+        return sid
+
+    def get(self, sid):
+        with self.lock:
+            v = self.s.get(sid)
+            if v and v["until"] < time.time():
+                del self.s[sid]
+                v = None
+            return v
+
+    def drop(self, sid):
+        with self.lock:
+            self.s.pop(sid, None)
+
+    def throttled(self, ip):
+        now = time.time()
+        with self.lock:
+            t = [x for x in self.fails.get(ip, []) if now - x < 600]
+            self.fails[ip] = t
+            return len(t) >= 10
+
+    def failed(self, ip):
+        with self.lock:
+            self.fails.setdefault(ip, []).append(time.time())
+
+
+class App:
+    def __init__(self, site, store_host, store_port, secure_cookie):
+        self.site = site
+        self.store_host, self.store_port = store_host, store_port
+        self.secure_cookie = secure_cookie
+        self.sessions = Sessions()
+
+    def admins(self):
+        return [a.lower() for a in self.site.admin_cfg().get("admins", [])]
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    server_version = "mailhub-admin"
+    app: App = None
+
+    # --- plumbing
+    def log_message(self, fmt, *args):
+        log.info("%s %s", self.client_address[0], fmt % args)
+
+    def session(self):
+        for part in self.headers.get("Cookie", "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == "mhadmin":
+                return v, self.app.sessions.get(v)
+        return None, None
+
+    def send(self, code, body, ctype="text/html; charset=utf-8", headers=()):
+        data = body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; "
+                         "frame-ancestors 'none'; base-uri 'none'")
+        for k, v in headers:
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def redirect(self, where, headers=()):
+        self.send_response(303)
+        self.send_header("Location", where)
+        self.send_header("Content-Length", "0")
+        for k, v in headers:
+            self.send_header(k, v)
+        self.end_headers()
+
+    def form(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > 64 * 1024:
+            raise ValueError("form too large")
+        raw = self.rfile.read(n).decode("utf-8", "replace")
+        return {k: v[0] for k, v in urllib.parse.parse_qs(raw, keep_blank_values=True).items()}
+
+    def page(self, title, body, sess=None, active="", msg=None, code=200):
+        nav = ""
+        if sess:
+            nav = "".join(f'<a href="{h}"{" class=on" if active == h else ""}>{t}</a>'
+                          for h, t in (("/users", "Users"), ("/accounts", "Accounts")))
+            nav += (f'<form method=post action="/logout" class=inline>'
+                    f'<input type=hidden name=csrf value="{esc(sess["csrf"])}">'
+                    f'<span class=muted>{esc(sess["user"])}</span> <button>Sign out</button></form>')
+        note = ""
+        if msg:
+            kind, text = msg
+            note = f'<div class="msg {kind}">{esc(text)}</div>'
+        self.send(code, f"<!doctype html><html><head><meta charset=utf-8>"
+                        f"<meta name=viewport content='width=device-width'>"
+                        f"<title>{esc(title)} - mailhub</title><style>{CSS}</style></head>"
+                        f"<body><header><b>mailhub</b>{nav}</header><main>{note}{body}</main></body></html>")
+
+    def flash(self, path, kind, text):
+        q = urllib.parse.urlencode({"k": kind, "m": text})
+        self.redirect(f"{path}?{q}")
+
+    def query(self):
+        return {k: v[0] for k, v in urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).items()}
+
+    def msg_from_query(self):
+        q = self.query()
+        if q.get("m") and q.get("k") in ("ok", "err"):
+            return q["k"], q["m"]
+        return None
+
+    def same_origin(self):
+        origin = self.headers.get("Origin")
+        if not origin or origin == "null":
+            return origin != "null"
+        return urllib.parse.urlsplit(origin).netloc == self.headers.get("Host", "")
+
+    # --- routing
+    def do_GET(self):
+        path = urllib.parse.urlsplit(self.path).path
+        sid, sess = self.session()
+        if path == "/login":
+            return self.login_page()
+        if not sess:
+            return self.redirect("/login")
+        if path == "/":
+            return self.redirect("/users")
+        if path == "/users":
+            return self.users_page(sess)
+        if path == "/accounts":
+            return self.accounts_page(sess)
+        if path == "/accounts/edit":
+            return self.account_page(sess, self.query().get("name"))
+        self.send(404, "not found", "text/plain")
+
+    def do_POST(self):
+        path = urllib.parse.urlsplit(self.path).path
+        if not self.same_origin():
+            return self.send(403, "cross-site request refused", "text/plain")
+        try:
+            f = self.form()
+        except ValueError as e:
+            return self.send(413, str(e), "text/plain")
+        if path == "/login":
+            return self.login(f)
+        sid, sess = self.session()
+        if not sess:
+            return self.redirect("/login")
+        if not secrets.compare_digest(f.get("csrf", ""), sess["csrf"]):
+            return self.send(403, "stale form; reload the page", "text/plain")
+        if sess["user"] not in self.app.admins():      # removed from admins meanwhile
+            self.app.sessions.drop(sid)
+            return self.redirect("/login")
+        routes = {"/logout": lambda: self.logout(sid),
+                  "/users/add": lambda: self.user_add(f),
+                  "/users/passwd": lambda: self.user_passwd(f),
+                  "/users/delete": lambda: self.user_delete(f, sess),
+                  "/accounts/save": lambda: self.account_save(f, sess),
+                  "/accounts/delete": lambda: self.account_delete(f)}
+        if path not in routes:
+            return self.send(404, "not found", "text/plain")
+        return routes[path]()
+
+    # --- sign in
+    def login_page(self, msg=None, code=200):
+        if not self.app.admins():
+            msg = msg or ("err", "No admins yet: list mail users in admin.toml as admins = [\"name\"].")
+        self.page("Sign in", """<h1>Sign in</h1><form method=post action="/login"><fieldset>
+<label><span>Mail user</span><input type=text name=user autofocus autocomplete=username></label>
+<label><span>Password</span><input type=password name=password autocomplete=current-password></label>
+<button>Sign in</button></fieldset></form>
+<p class=muted>Use your mail login. Only users listed as admins in admin.toml can sign in.</p>""",
+                  msg=msg, code=code)
+
+    def login(self, f):
+        ip = self.client_address[0]
+        user, pw = f.get("user", "").strip().lower(), f.get("password", "")
+        if self.app.sessions.throttled(ip):
+            return self.login_page(("err", "Too many failed sign-ins; wait ten minutes."), 429)
+        ok = False
+        if user in self.app.admins() and pw:
+            try:
+                imap_login(self.app.store_host, self.app.store_port, user, pw)
+                ok = True
+            except Exception as e:
+                log.info("sign-in %s from %s failed: %s", user, ip, type(e).__name__)
+        if not ok:
+            self.app.sessions.failed(ip)
+            time.sleep(1)
+            return self.login_page(("err", "Wrong user or password, or not an admin."), 403)
+        sid = self.app.sessions.new(user)
+        log.info("sign-in %s from %s", user, ip)
+        cookie = f"mhadmin={sid}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_SECONDS}"
+        if self.app.secure_cookie:
+            cookie += "; Secure"
+        self.redirect("/users", [("Set-Cookie", cookie)])
+
+    def logout(self, sid):
+        self.app.sessions.drop(sid)
+        self.redirect("/login", [("Set-Cookie", "mhadmin=; Path=/; Max-Age=0")])
+
+    # --- users
+    def users_page(self, sess):
+        site, admins = self.app.site, self.app.admins()
+        delivers = {}
+        for a, _ in site.accounts():
+            d = a.get("deliver", "route")
+            delivers.setdefault(d, []).append(a.get("name", "?"))
+        csrf = esc(sess["csrf"])
+        rows = ""
+        for u in site.users():
+            badge = " <span class=muted>(admin)</span>" if u in admins else ""
+            accts = ", ".join(esc(x) for x in delivers.get(u, [])) or '<span class=muted>none</span>'
+            rows += f"""<tr><td><b>{esc(u)}</b>{badge}</td><td>{accts}</td><td>
+<form method=post action="/users/passwd" class=inline><input type=hidden name=csrf value="{csrf}">
+<input type=hidden name=user value="{esc(u)}"><input type=password name=password placeholder="new password" autocomplete=new-password>
+<input type=password name=password2 placeholder="again" autocomplete=new-password> <button>Set password</button></form>
+<form method=post action="/users/delete" class=inline><input type=hidden name=csrf value="{csrf}">
+<input type=hidden name=user value="{esc(u)}"> <label class=inline><input type=checkbox name=confirm value=yes> sure</label>
+<button>Delete</button></form></td></tr>"""
+        body = f"""<h1>Mail users</h1>
+<table><tr><th>User</th><th>Accounts delivering here</th><th></th></tr>{rows or '<tr><td colspan=3>No users yet.</td></tr>'}</table>
+<p class=muted>A mail user is a mail login only: never a system account. Deleting one keeps its mail
+(<code>/srv/mail/NAME</code>); adding the name again brings it back.</p>
+<h2>Add a user</h2><form method=post action="/users/add"><fieldset><input type=hidden name=csrf value="{csrf}">
+<label><span>Name</span><input type=text name=user pattern="[a-z0-9][a-z0-9._\\-]{{0,63}}" required></label>
+<label><span>Password</span><input type=password name=password autocomplete=new-password required minlength={MIN_PASSWORD}></label>
+<label><span>Again</span><input type=password name=password2 autocomplete=new-password required></label>
+<button>Add user</button></fieldset></form>"""
+        self.page("Users", body, sess, "/users", self.msg_from_query())
+
+    def _checked_password(self, f):
+        pw = f.get("password", "")
+        if pw != f.get("password2", ""):
+            raise ValueError("the two passwords differ")
+        if len(pw) < MIN_PASSWORD:
+            raise ValueError(f"passwords need at least {MIN_PASSWORD} characters")
+        return pw
+
+    def user_add(self, f):
+        name = f.get("user", "").strip().lower()
+        try:
+            if name in self.app.site.users():
+                raise ValueError(f"{name} already exists")
+            self.app.site.set_password(name, hash_password(self._checked_password(f)))
+        except (ValueError, RuntimeError) as e:
+            return self.flash("/users", "err", str(e))
+        log.info("user %s added", name)
+        self.flash("/users", "ok", f"Added {name}.")
+
+    def user_passwd(self, f):
+        name = f.get("user", "")
+        try:
+            if name not in self.app.site.users():
+                raise ValueError(f"no user {name}")
+            self.app.site.set_password(name, hash_password(self._checked_password(f)))
+        except (ValueError, RuntimeError) as e:
+            return self.flash("/users", "err", str(e))
+        log.info("user %s: password changed", name)
+        self.flash("/users", "ok", f"Password for {name} changed.")
+
+    def user_delete(self, f, sess):
+        name = f.get("user", "")
+        try:
+            if f.get("confirm") != "yes":
+                raise ValueError("tick 'sure' to delete a user")
+            if name == sess["user"]:
+                raise ValueError("you cannot delete the user you are signed in as")
+            used = [a.get("name") for a, _ in self.app.site.accounts() if a.get("deliver") == name]
+            if used:
+                raise ValueError(f"accounts deliver to {name}: {', '.join(used)}; change them first")
+            self.app.site.delete_user(name)
+        except (ValueError, OSError) as e:
+            return self.flash("/users", "err", str(e))
+        log.info("user %s deleted", name)
+        self.flash("/users", "ok", f"Deleted {name}; its mail is kept.")
+
+    # --- accounts
+    def accounts_page(self, sess):
+        rows = ""
+        for a, src in self.app.site.accounts():
+            n = a.get("name", "?")
+            if "error" in a:
+                rows += f"<tr><td>{esc(n)}</td><td colspan=4 class=err>{esc(src)}: {esc(a['error'])}</td></tr>"
+                continue
+            state = "on" if a.get("enabled", True) else "<span class=muted>off</span>"
+            edit = (f'<a href="/accounts/edit?name={urllib.parse.quote(n)}">edit</a>' if src != "fetch.toml"
+                    else '<span class=muted>in fetch.toml</span>')
+            rows += (f"<tr><td><b>{esc(n)}</b></td><td>{esc(a.get('username', ''))} @ {esc(a.get('host', ''))}</td>"
+                     f"<td>{esc(', '.join(a.get('folders', ['INBOX'])))}</td><td>{esc(a.get('deliver', 'route'))}</td>"
+                     f"<td>{state}</td><td>{edit}</td></tr>")
+        body = f"""<h1>Outside mail accounts</h1>
+<table><tr><th>Account</th><th>Login</th><th>Folders</th><th>Delivers to</th><th>Fetching</th><th></th></tr>
+{rows or '<tr><td colspan=6>No accounts yet.</td></tr>'}</table>
+<p class=muted>The fetcher picks up a change within a few seconds. <a href="/accounts/edit">Add an account</a></p>"""
+        self.page("Accounts", body, sess, "/accounts", self.msg_from_query())
+
+    def account_page(self, sess, name, values=None, msg=None):
+        site = self.app.site
+        a, src = (site.account(name) if name else (None, None))
+        if name and a is None:
+            return self.flash("/accounts", "err", f"no account {name}")
+        if src == "fetch.toml":
+            return self.flash("/accounts", "err", f"{name} is defined in fetch.toml; edit it there")
+        v = dict(a or {"tls": "ssl", "folders": ["INBOX"], "after": "keep", "initial": "new",
+                       "idle": True, "enabled": True, "poll_seconds": 300})
+        if values:
+            v.update(values)
+        targets = site.users() + (["route"] if site.fetch_cfg().get("routes") else [])
+
+        def sel(key, opts):
+            cur = str(v.get(key, ""))
+            return f"<select name={key}>" + "".join(
+                f"<option value='{esc(o)}'{' selected' if o == cur else ''}>{esc(t)}</option>" for o, t in opts) + "</select>"
+
+        def chk(key):
+            return f"<input type=checkbox name={key} value=yes{' checked' if v.get(key, True) else ''}>"
+
+        new = a is None
+        name_field = (f"<input type=text name=name value='{esc(v.get('name', ''))}' required>"
+                      f"<input type=hidden name=new value=1>" if new else
+                      f"<b>{esc(name)}</b><input type=hidden name=name value='{esc(name)}'>")
+        stored = (not new) and os.path.exists(site.secret_path(name))
+        pw_note = "leave empty to keep the stored one" if stored else "stored for the fetcher only, never shown"
+        del_form = "" if new else f"""<h2>Delete</h2><form method=post action="/accounts/delete">
+<input type=hidden name=csrf value="{esc(sess['csrf'])}"><input type=hidden name=name value="{esc(name)}">
+<label class=inline><input type=checkbox name=confirm value=yes> sure</label> <button>Delete this account</button>
+<p class=muted>Mail already fetched stays in the users' mailboxes.</p></form>"""
+        body = f"""<h1>{'Add an account' if new else 'Account ' + esc(name)}</h1>
+<form method=post action="/accounts/save"><fieldset><input type=hidden name=csrf value="{esc(sess['csrf'])}">
+<label><span>Name</span>{name_field}</label>
+<label><span>IMAP server</span><input type=text name=host value="{esc(v.get('host', ''))}" required placeholder="imap.example.com"></label>
+<label><span>Security</span>{sel('tls', [('ssl', 'SSL/TLS (993)'), ('starttls', 'STARTTLS (143)'), ('none', 'none (LAN only)')])}</label>
+<label><span>Port</span><input type=number name=port min=1 max=65535 value="{esc(v.get('port', ''))}" placeholder="default"></label>
+<label><span>Check certificate</span>{chk('tls_verify')}</label>
+<label><span>Login</span><input type=text name=username value="{esc(v.get('username', ''))}" required autocomplete=off></label>
+<label><span>Password</span><input type=password name=password autocomplete=new-password> <span class=muted>{pw_note}</span></label>
+<label><span>Folders</span><input type=text name=folders value="{esc(', '.join(v.get('folders', ['INBOX'])))}"> <span class=muted>comma-separated</span></label>
+<label><span>Deliver to</span>{sel('deliver', [(t, t) for t in targets])}</label>
+<label><span>After fetching</span>{sel('after', [('keep', 'keep on the server, unread'), ('delete', 'delete from the server')])}</label>
+<label><span>First run</span>{sel('initial', [('new', 'only mail arriving from now'), ('all', 'import the existing mail too')])}</label>
+<label><span>Push (IDLE)</span>{chk('idle')} <span class=muted>else poll every</span>
+<input type=number name=poll_seconds min=30 value="{esc(v.get('poll_seconds', 300))}" style="width:6em"> s</label>
+<label><span>Fetching on</span>{chk('enabled')}</label>
+<button name=action value=save>Save</button> <button name=action value=test>Test sign-in</button>
+</fieldset></form>{del_form}"""
+        self.page("Account", body, sess, "/accounts", msg)
+
+    def _account_from_form(self, f):
+        name = f.get("name", "").strip()
+        if not ACCT_RE.match(name):
+            raise ValueError("account names: letters, digits, . _ - (up to 64)")
+        host = f.get("host", "").strip()
+        if not HOST_RE.match(host):
+            raise ValueError("the server name is not valid")
+        tls = f.get("tls", "ssl")
+        if tls not in ("ssl", "starttls", "none"):
+            raise ValueError("bad security setting")
+        username = f.get("username", "").strip()
+        if not username or any(c in username for c in "\r\n"):
+            raise ValueError("a login is needed")
+        folders = [x.strip() for x in f.get("folders", "INBOX").split(",") if x.strip()] or ["INBOX"]
+        if any(any(c in x for c in "\r\n\"\\") for x in folders):
+            raise ValueError("folder names cannot hold quotes, backslashes or line breaks")
+        site = self.app.site
+        deliver = f.get("deliver", "")
+        if deliver != "route" and deliver not in site.users():
+            raise ValueError("choose a mail user to deliver to")
+        if deliver == "route" and not site.fetch_cfg().get("routes"):
+            raise ValueError("deliver = route needs [routes] in fetch.toml")
+        a = {"name": name, "enabled": f.get("enabled") == "yes", "host": host, "tls": tls,
+             "username": username, "password_file": site.secret_path(name), "folders": folders,
+             "deliver": deliver, "after": f.get("after") if f.get("after") in ("keep", "delete") else "keep",
+             "initial": f.get("initial") if f.get("initial") in ("new", "all") else "new",
+             "idle": f.get("idle") == "yes"}
+        if f.get("tls_verify") != "yes":
+            a["tls_verify"] = False
+        if f.get("port", "").strip():
+            p = int(f["port"])
+            if not 0 < p < 65536:
+                raise ValueError("port out of range")
+            a["port"] = p
+        ps = int(f.get("poll_seconds") or 300)
+        a["poll_seconds"] = max(ps, 30)
+        return a
+
+    def account_save(self, f, sess):
+        site = self.app.site
+        try:
+            a = self._account_from_form(f)
+        except ValueError as e:
+            known = site.account(f.get("name", ""))[0] is not None
+            return self.account_page(sess, f.get("name") if known else None,
+                                     values=self._form_values(f), msg=("err", str(e)))
+        existing, src = site.account(a["name"])
+        if existing is not None and f.get("new"):
+            return self.account_page(sess, None, values=a, msg=("err", f"{a['name']} already exists"))
+        editing = existing is not None
+        if src == "fetch.toml":
+            return self.flash("/accounts", "err", f"{a['name']} is defined in fetch.toml; edit it there")
+        password = f.get("password", "")
+        if any(c in password for c in "\r\n"):
+            return self.account_page(sess, a["name"] if editing else None, values=a,
+                                     msg=("err", "a password cannot hold a line break"))
+        if f.get("action") == "test":
+            pw = password
+            if not pw and editing and os.path.exists(site.secret_path(a["name"])):
+                with open(site.secret_path(a["name"]), encoding="utf-8") as fh:
+                    pw = fh.read().strip()
+            if not pw:
+                msg = ("err", "enter the password to test")
+            else:
+                try:
+                    folders = imap_login(a["host"], a.get("port", 993 if a["tls"] == "ssl" else 143),
+                                         a["username"], pw, a["tls"], a.get("tls_verify", True), True)
+                    missing = [x for x in a["folders"] if x not in folders]
+                    msg = ("ok" if not missing else "err",
+                           "Signed in. Folders: " + ", ".join(folders[:40]) +
+                           (f". Not found: {', '.join(missing)}" if missing else ""))
+                except Exception as e:
+                    msg = ("err", f"Sign-in failed: {e}")
+            return self.account_page(sess, a["name"] if editing else None, values=a, msg=msg)
+        if not editing and not password:
+            return self.account_page(sess, None, values=a, msg=("err", "a new account needs its password"))
+        if not editing and a["name"] in [x.get("name") for x, _ in site.accounts()]:
+            return self.account_page(sess, None, values=a, msg=("err", f"{a['name']} already exists"))
+        try:
+            site.save_account(a, password or None)
+        except OSError as e:
+            return self.flash("/accounts", "err", f"cannot save: {e}")
+        log.info("account %s %s", a["name"], "changed" if editing else "added")
+        self.flash("/accounts", "ok", f"Saved {a['name']}; the fetcher reloads within a few seconds.")
+
+    @staticmethod
+    def _form_values(f):
+        v = {k: f[k] for k in ("name", "host", "tls", "username", "deliver", "after", "initial", "port",
+                               "poll_seconds") if k in f}
+        v["folders"] = [x.strip() for x in f.get("folders", "").split(",") if x.strip()]
+        for k in ("enabled", "idle", "tls_verify"):
+            v[k] = f.get(k) == "yes"
+        return v
+
+    def account_delete(self, f):
+        name = f.get("name", "")
+        a, src = self.app.site.account(name)
+        if a is None or src == "fetch.toml":
+            return self.flash("/accounts", "err", f"cannot delete {name} here")
+        if f.get("confirm") != "yes":
+            return self.flash("/accounts", "err", "tick 'sure' to delete an account")
+        try:
+            self.app.site.delete_account(name)
+        except OSError as e:
+            return self.flash("/accounts", "err", str(e))
+        log.info("account %s deleted", name)
+        self.flash("/accounts", "ok", f"Deleted {name}.")
+
+
+# ---------------------------------------------------------------- main
+
+def cmd_passwd(site, name, stdin):
+    name = name.lower()
+    if stdin or not sys.stdin.isatty():
+        pw = sys.stdin.readline().rstrip("\n")
+    else:
+        pw = getpass.getpass(f"password for {name}: ")
+        if pw != getpass.getpass("again: "):
+            sys.exit("the two passwords differ")
+    if len(pw) < MIN_PASSWORD:
+        sys.exit(f"passwords need at least {MIN_PASSWORD} characters")
+    added = site.set_password(name, hash_password(pw))
+    print(f"{'added' if added else 'changed'} {name}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd")
+    s = sub.add_parser("serve", help="run the web interface (default)")
+    s.add_argument("--listen", default=os.environ.get("MAILHUB_ADMIN_LISTEN", "0.0.0.0:8080"))
+    p = sub.add_parser("passwd", help="add a mail user or set its password")
+    p.add_argument("name")
+    p.add_argument("--stdin", action="store_true", help="read the password from stdin")
+    sub.add_parser("users", help="list the mail users")
+    args = ap.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    site = Site()
+    if args.cmd == "passwd":
+        return cmd_passwd(site, args.name, args.stdin)
+    if args.cmd == "users":
+        print("\n".join(site.users()))
+        return
+    listen = getattr(args, "listen", None) or os.environ.get("MAILHUB_ADMIN_LISTEN", "0.0.0.0:8080")
+    cfg = site.admin_cfg()
+    host, _, port = listen.rpartition(":")
+    Handler.app = App(site, cfg.get("store_host", "store"), int(cfg.get("store_port", 143)),
+                      bool(cfg.get("secure_cookie", False)))
+    srv = http.server.ThreadingHTTPServer((host or "0.0.0.0", int(port)), Handler)
+    log.info("listening on %s; admins: %s", listen, ", ".join(Handler.app.admins()) or "(none yet)")
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

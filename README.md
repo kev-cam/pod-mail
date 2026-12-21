@@ -11,6 +11,7 @@ SimGuru email agent and for other mail-driven tools.
 |---|---|---|
 | 1 | Store (Dovecot 2.4 + Sieve), push fetcher, test harness | **done** |
 | 1b | Peer sync: several hubs, and an existing Dovecot server, kept identical (two-way or pull) | **done** |
+| 1c | Admin web interface: mail users and outside accounts | **done** |
 | 2 | Outgoing through the Comcast relay with DKIM; optional SMTP/SMTPS intake; DNS tools | next |
 | 3 | Webmail (Roundcube), Thunderbird over Xpra, HTTPS front door | |
 | 4 | Attachments split out, served over HTTPS by message id | |
@@ -57,6 +58,12 @@ Options per account: `tls` (ssl/starttls/none), `folders`, `after`
 (keep: leave mail on the outside server, unread; delete: remove once
 delivered), `initial` (new: only mail arriving from now; all: import the
 existing mail too), `idle`, `poll_seconds`.
+
+Accounts can also be kept one per file in `accounts.d/*.toml` next to
+`fetch.toml` (the admin interface writes them there); `fetch.toml` itself is
+then optional. The fetcher watches both, and the accounts' password files,
+and restarts itself within a few seconds of a change; a change that does not
+validate is logged and the running configuration is kept.
 
 Known limit: if the store refuses a message (for example an unknown user),
 that folder retries it and stops advancing until it is fixed; nothing is lost.
@@ -106,17 +113,44 @@ the protocol is plain text unless `tls = "tls"` is used. Keep port 12345 to
 the LAN (block it at the edge, IPv6 included); between sites use TLS or a
 tunnel.
 
+**Admin** (`store/mailhub_admin.py`, the `admin` mode of the store image): a
+web interface to add and delete mail users, set their passwords, and add,
+edit, test, switch off and delete outside IMAP accounts. It needs the site
+directory read-write and a secrets volume that the fetcher mounts read-only.
+
+- Users go into the `users` file with a SHA512-CRYPT hash; a new user can
+  sign in at once. Deleting a user keeps its mail, and is refused while an
+  account still delivers to it.
+- Accounts go into `accounts.d/<name>.toml`; the password into
+  `/var/lib/mailhub/secrets/<name>` (0400, owned by the fetcher), never into
+  the site directory, a page or a log. *Test sign-in* logs in to the outside
+  server and lists its folders without saving. Accounts written in
+  `fetch.toml` are shown but not edited.
+- Sign-in is with a mail user's own password, checked by an IMAP login to
+  the store; only the users in `admin.toml` (`admins = ["kc"]`) get in. Ten
+  failures from one address within ten minutes lock that address out for
+  up to ten minutes.
+  Forms carry a CSRF token and cross-site posts are refused.
+- The first admin's password is set on the command line:
+  `podman exec -it mailhub-admin mailhub-admin passwd NAME`.
+- It is plain HTTP for now: keep it on 127.0.0.1 (the default) and use
+  `ssh -L 10180:127.0.0.1:10180 <host>` until the HTTPS front door (step 3).
+
 ## Deploy
 
     deploy/install.sh SITE_DIR --start
 
-builds the store image and installs it as rootless Podman Quadlet services
-of the current user (`systemctl --user`): `mailhub-store`, plus
-`mailhub-peersync` when SITE_DIR has a `peers.toml`. It refuses to install
-when a peer's secret is missing or the config does not validate, and it
+builds the images and installs them as rootless Podman Quadlet services of
+the current user (`systemctl --user`) on a private network `mailhub`:
+`mailhub-store`, `mailhub-fetch`, `mailhub-admin`, plus `mailhub-peersync`
+when SITE_DIR has a `peers.toml`. A missing `users` file, `accounts.d/` and
+`admin.toml` are created empty. It refuses to install when a secret named in
+`peers.toml` or `fetch.toml` is missing or a config does not validate, and it
 never reads a secret. IMAP is published on 127.0.0.1:10143
-(`MAILHUB_IMAP_PUBLISH`). Run `loginctl enable-linger` once so the services
-run without a login. Run it again after `git pull` to update.
+(`MAILHUB_IMAP_PUBLISH`), the admin interface on 127.0.0.1:10180
+(`MAILHUB_ADMIN_PUBLISH`; empty for none). Run `loginctl enable-linger` once
+so the services run without a login. Run it again after `git pull` to
+update.
 
 ## Test
 
@@ -144,6 +178,17 @@ One hub pulling from `test/nas3sim`. Checks: the first pull makes an exact
 copy (folders, flags) even while the server is down at first, the hub's
 earlier mail is kept aside, changes on the server arrive, changes on the
 hub are undone, and the server's files are never touched.
+
+    bash test/run-admin.sh        # admin web interface
+
+A store, the admin interface and the fetcher sharing one site directory,
+and a fake outside server. Checks: sign-in (wrong password, non-admin,
+CSRF, cross-site), adding a user and its immediate IMAP login, invalid names
+and short passwords refused, password change, *Test sign-in*, adding an
+account and the fetcher picking it up (waiting mail and push), the password
+file's mode and owner, switching an account off, the delete guards, deleting
+an account and a user, the command-line `passwd`, and no password in any
+log or site file.
 
 ## Licence
 
