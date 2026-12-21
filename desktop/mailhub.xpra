@@ -1,0 +1,15 @@
+# Xpra session file for the pod-mail Thunderbird desktop, as deploy/install.sh
+# publishes it (ssh on 127.0.0.1:2222, user tb). Load it in Xpra-Launcher
+# ("Load"), or run:  Xpra-Launcher.exe mailhub.xpra
+# From another machine set host to the hub's host and add a jump through
+# its sshd, e.g.  ssh=ssh -J you@hubhost  (and host=127.0.0.1).
+#
+# ssh: an OpenSSH client that finds your key. On Windows, Xpra's built-in
+# ssh only looks in %USERPROFILE%\.ssh; Cygwin's ssh uses your Cygwin ~/.ssh.
+# Delete the line to use the built-in one.
+mode=ssh
+host=127.0.0.1
+ssh-port=2222
+username=tb
+ssh=C:\cygwin64\bin\ssh.exe
+autoconnect=no
