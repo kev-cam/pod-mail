@@ -70,8 +70,8 @@ nas_kev() { list $P-nas3 kev | sed 's/^\./ /'; }
 # wait until a command's output contains a pattern (or, with -n, does not)
 wait_for() { # timeout-seconds [-n] pattern cmd...
   local to=$1 neg=0; shift; [ "$1" = -n ] && { neg=1; shift; }; local pat=$1; shift
-  local s=$(date +%s.%N) i out
-  for i in $(seq 1 $(( to * 5 ))); do
+  local s=$(date +%s.%N) end=$(( $(date +%s) + to )) out
+  while [ "$(date +%s)" -le $end ]; do   # by the clock: each check is a podman exec
     out=$("$@")
     if [ $neg = 0 ]; then echo "$out" | grep -q -- "$pat" && { echo "$(date +%s.%N) - $s" | bc; return 0; }
     else echo "$out" | grep -q -- "$pat" || { echo "$(date +%s.%N) - $s" | bc; return 0; }; fi

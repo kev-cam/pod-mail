@@ -88,6 +88,8 @@ def check(cfg, users):
             errs.append(f"peer {n}: password_file path must not contain spaces")
         if p.get("tls", "none") not in ("none", "tls"):
             errs.append(f"peer {n}: tls must be none or tls")
+        if p.get("direction", "both") not in ("both", "pull"):
+            errs.append(f"peer {n}: direction must be both or pull")
         m = p.get("users")
         if m == "same":
             continue
@@ -173,10 +175,30 @@ class PeerWorker(threading.Thread):
         home = self.users[user]
         remote = self.umap[user]
         full = not os.path.exists(self.marker(user))
+        # pull: make the local mailbox an exact copy of the peer's and never
+        # write to the peer (doveadm backup -R). Local-only changes for that
+        # user are undone at the next pull.
+        pull = self.peer.get("direction", "both") == "pull"
+        moved = self.marker(user) + ".moved"
+        if pull and full and not os.path.exists(moved):
+            # The hub's INBOX (made by any delivery or login) has its own
+            # mailbox GUID and UIDs; backup would have to delete it to take
+            # the peer's, and an INBOX cannot be deleted. Start the first pull
+            # from an empty Maildir, keeping the old one beside it, never
+            # deleting it. Done once per first pull, not on every retry.
+            md = os.path.join(home, "Maildir")
+            if os.path.isdir(md):
+                aside = f"{md}.before-pull-{self.name_}-{time.strftime('%Y%m%d%H%M%S')}"
+                os.rename(md, aside)
+                log.warning("%s/%s: first pull; kept the hub's earlier mail in %s",
+                            self.name_, user, aside)
+            open(moved, "w").close()
         cmd = ["doveadm", "-c", self.conf,
                "-o", f"mail_home={home}",
                "-o", f"mail_path={home}/Maildir",
-               "sync"]
+               "backup" if pull else "sync"]
+        if pull:
+            cmd.append("-R")
         if full:
             cmd.append("-f")
         cmd += ["--no-userdb-lookup", self.dest()]
@@ -195,18 +217,28 @@ class PeerWorker(threading.Thread):
                 with open(self.marker(user), "w") as f:
                     f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} full sync with "
                             f"{self.dest()} as {remote}\n")
+                if os.path.exists(moved):
+                    os.unlink(moved)
             self.syncs += 1
             self.on_synced(user)
             for line in out.splitlines():
                 log.warning("%s/%s: %s", self.name_, user, line)
-            log.info("synced %s <-> %s:%s%s (%s, %.2fs)", user, self.name_, remote,
+            log.info("synced %s %s %s:%s%s (%s, %.2fs)", user, "<-" if pull else "<->", self.name_, remote,
                      " [full]" if full else "", why, dt)
             if rc == 2:
                 self.request(user, "rerun")
             return True
         self.failures += 1
-        log.error("sync %s <-> %s:%s failed rc=%s (%.2fs): %s", user, self.name_, remote,
+        log.error("sync %s %s %s:%s failed rc=%s (%.2fs): %s", user, "<-" if pull else "<->", self.name_, remote,
                   rc, dt, out.splitlines()[-1] if out else "")
+        if pull and not full and "can't be deleted" in out:
+            # Something wrote to this user on the hub (a delivery takes a UID
+            # the peer has not used), and a one-way copy cannot undo that in
+            # place. Start the user over from the peer; the next attempt is a
+            # first pull, which keeps the hub's Maildir aside.
+            log.warning("%s/%s: written to on the hub; pulling it again from the start",
+                        self.name_, user)
+            os.unlink(self.marker(user))
         return False
 
     def run(self):
