@@ -21,7 +21,12 @@ Sign-in is with a mail user's own password (checked by IMAP LOGIN against
 the store); only the users listed in /etc/mailhub/admin.toml (`admins =
 [...]`) get in. Accounts defined in fetch.toml are shown but not edited.
 
-The first admin is set up in the browser: while no admin can sign in (no
+A fresh hub (no admin can sign in) gets the admin "admin" with password
+"admin", added to admin.toml; signed in with that password, the admin is
+sent to /password before anything else once any mail account fetches,
+and cannot turn fetching on until it is changed. With default_admin =
+false in admin.toml, the first admin is set up in the browser instead:
+while no admin can sign in (no
 name in admin.toml is a mail user with a password), the server keeps a
 one-time key in /etc/mailhub/setup/token and serves /setup?token=KEY,
 where the first admin picks a name (one listed in admin.toml, or any name
@@ -63,6 +68,10 @@ USER_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 ACCT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 HOST_RE = re.compile(r"^[A-Za-z0-9.:_\[\]-]{1,253}$")
 MIN_PASSWORD = 10
+# A fresh hub gets this admin (admin.toml: default_admin = false turns it off,
+# leaving the one-time setup link). Signed in with it, the admin must choose
+# a new password before anything else once any mail account is fetching.
+DEFAULT_ADMIN, DEFAULT_PASSWORD = "admin", "admin"
 MIN_RSA_BITS = 2048
 KEY_TYPES = ("ssh-ed25519", "ssh-rsa", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384",
              "ecdsa-sha2-nistp521", "sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com")
@@ -83,6 +92,7 @@ class Site:
         self.secrets = secrets_dir
         self.lockfile = os.path.join(root, ".admin.lock")
         self.setup_path = os.path.join(root, "setup", "token")
+        self.default_marker = os.path.join(root, "setup", "default-admin")
         self.keys_dir = os.path.join(root, "desktop-keys")
         self.keys_path = os.path.join(self.keys_dir, "authorized_keys")
         self.removed_path = os.path.join(self.keys_dir, "removed")
@@ -224,6 +234,35 @@ class Site:
         """True while no admin can sign in: no name in admin.toml is a mail user."""
         admins = {a.lower() for a in self.admin_cfg().get("admins", [])}
         return not (admins & set(self.users()))
+
+    def make_default_admin(self):
+        """On a hub where no admin can sign in, add the default admin (a mail
+        user, listed in admin.toml) with the default password. Returns True
+        if it was made."""
+        if not self.setup_needed() or self.admin_cfg().get("default_admin", True) is False:
+            return False
+        if DEFAULT_ADMIN in self.users():
+            return False                # a user of that name keeps its password
+        # (at start-up, before the server takes requests)
+        self.add_admin(DEFAULT_ADMIN)
+        self.set_password(DEFAULT_ADMIN, hash_password(DEFAULT_PASSWORD))
+        os.makedirs(os.path.dirname(self.default_marker), mode=0o700, exist_ok=True)
+        self.write_atomic(self.default_marker, "admin / admin: change it\n", mode=0o600)
+        return True
+
+    def default_admin_waiting(self):
+        return os.path.exists(self.default_marker)
+
+    def password_changed(self, name):
+        if name == DEFAULT_ADMIN:
+            try:
+                os.unlink(self.default_marker)
+            except FileNotFoundError:
+                pass
+
+    def active_accounts(self):
+        return [a.get("name") for a, _ in self.accounts()
+                if a.get("enabled", True) and not a.get("error")]
 
     def setup_token(self, create=True):
         try:
@@ -473,11 +512,18 @@ class Sessions:
         self.s = {}           # sid -> {user, csrf, until}
         self.fails = {}       # ip -> [times]
 
-    def new(self, user):
+    def new(self, user, default_pw=False):
         sid, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(24)
         with self.lock:
-            self.s[sid] = {"user": user, "csrf": csrf, "until": time.time() + SESSION_SECONDS}
+            self.s[sid] = {"user": user, "csrf": csrf, "until": time.time() + SESSION_SECONDS,
+                           "default_pw": default_pw}
         return sid
+
+    def password_changed(self, user):
+        with self.lock:
+            for v in self.s.values():
+                if v["user"] == user:
+                    v["default_pw"] = False
 
     def get(self, sid):
         with self.lock:
@@ -564,11 +610,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         nav = ""
         if sess:
             nav = "".join(f'<a href="{h}"{" class=on" if active == h else ""}>{t}</a>'
-                          for h, t in (("/users", "Users"), ("/accounts", "Accounts"), ("/keys", "Desktop keys")))
+                          for h, t in (("/users", "Users"), ("/accounts", "Accounts"), ("/keys", "Desktop keys"),
+                                       ("/password", "Password")))
             nav += (f'<form method=post action="/logout" class=inline>'
                     f'<input type=hidden name=csrf value="{esc(sess["csrf"])}">'
                     f'<span class=muted>{esc(sess["user"])}</span> <button>Sign out</button></form>')
         note = ""
+        if sess and sess.get("default_pw") and active != "/password":
+            note = ('<div class="msg err">You are signed in with the default password. '
+                    '<a href="/password">Change it</a>: it must be changed before any mail account fetches.</div>')
         if msg:
             kind, text = msg
             note = f'<div class="msg {kind}">{esc(text)}</div>'
@@ -614,6 +664,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.first_admin_page(self.query().get("token", ""))
         if not sess:
             return self.redirect("/login")
+        if path == "/password":
+            return self.password_page(sess, self.msg_from_query())
+        if self.must_change(sess):
+            return self.redirect("/password")
         if path == "/":
             return self.redirect("/users")
         if path == "/users":
@@ -646,6 +700,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if sess["user"] not in self.app.admins():      # removed from admins meanwhile
             self.app.sessions.drop(sid)
             return self.redirect("/login")
+        if path == "/logout":
+            return self.logout(sid)
+        if path == "/password":
+            return self.password_save(f, sess)
+        if self.must_change(sess):
+            return self.redirect("/password")
         routes = {"/logout": lambda: self.logout(sid),
                   "/users/add": lambda: self.user_add(f),
                   "/users/passwd": lambda: self.user_passwd(f),
@@ -660,6 +720,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     # --- sign in
     def login_page(self, msg=None, code=200):
+        if not msg and self.app.site.default_admin_waiting():
+            msg = ("ok", "New hub: sign in as admin, password admin. You will be asked to choose "
+                         "a new password before any mail account fetches.")
         if self.app.site.setup_needed():
             self.app.site.setup_token()          # (made if missing)
             msg = msg or ("err", "No admin can sign in yet. Open the setup link that deploy/install.sh "
@@ -687,8 +750,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.app.sessions.failed(ip)
             time.sleep(1)
             return self.login_page(("err", "Wrong user or password, or not an admin."), 403)
-        sid = self.app.sessions.new(user)
-        log.info("sign-in %s from %s", user, ip)
+        default_pw = user == DEFAULT_ADMIN and pw == DEFAULT_PASSWORD
+        sid = self.app.sessions.new(user, default_pw)
+        log.info("sign-in %s from %s%s", user, ip, " (default password)" if default_pw else "")
         cookie = f"mhadmin={sid}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_SECONDS}"
         if self.app.secure_cookie:
             cookie += "; Secure"
@@ -799,6 +863,38 @@ a mail user (a mail login, never a system account), and signs in here with this 
             raise ValueError(f"passwords need at least {MIN_PASSWORD} characters")
         return pw
 
+    def must_change(self, sess):
+        return bool(sess.get("default_pw")) and bool(self.app.site.active_accounts())
+
+    def password_page(self, sess, msg=None, code=200):
+        why = ""
+        if sess.get("default_pw"):
+            act = self.app.site.active_accounts()
+            why = ("<p>You signed in with the default password" +
+                   (f" and mail accounts are fetching ({esc(', '.join(act))}): choose a new password to go on."
+                    if act else ". Choose your own before any mail account fetches.") + "</p>")
+        body = f"""<h1>Your password</h1>{why}<form method=post action="/password"><fieldset>
+<input type=hidden name=csrf value="{esc(sess['csrf'])}">
+<label><span>User</span><b>{esc(sess['user'])}</b></label>
+<label><span>New password</span><input type=password name=password autocomplete=new-password required minlength={MIN_PASSWORD} autofocus></label>
+<label><span>Again</span><input type=password name=password2 autocomplete=new-password required></label>
+<button>Change password</button></fieldset></form>"""
+        self.page("Your password", body, sess, "/password", msg, code)
+
+    def password_save(self, f, sess):
+        name = sess["user"]
+        try:
+            pw = self._checked_password(f)
+            if pw == DEFAULT_PASSWORD:
+                raise ValueError("choose a password other than the default")
+            self.app.site.set_password(name, hash_password(pw))
+        except (ValueError, RuntimeError) as e:
+            return self.password_page(sess, ("err", str(e)), 400)
+        self.app.site.password_changed(name)
+        self.app.sessions.password_changed(name)
+        log.info("user %s: own password changed", name)
+        self.flash("/users", "ok", "Your password is changed.")
+
     def user_add(self, f):
         name = f.get("user", "").strip().lower()
         try:
@@ -818,6 +914,8 @@ a mail user (a mail login, never a system account), and signs in here with this 
             self.app.site.set_password(name, hash_password(self._checked_password(f)))
         except (ValueError, RuntimeError) as e:
             return self.flash("/users", "err", str(e))
+        self.app.site.password_changed(name)
+        self.app.sessions.password_changed(name)
         log.info("user %s: password changed", name)
         self.flash("/users", "ok", f"Password for {name} changed.")
 
@@ -947,6 +1045,9 @@ a mail user (a mail login, never a system account), and signs in here with this 
         return a
 
     def account_save(self, f, sess):
+        if sess.get("default_pw") and f.get("enabled") == "yes":
+            return self.flash("/password", "err",
+                              "Change the default admin password before a mail account fetches.")
         site = self.app.site
         try:
             a = self._account_from_form(f)
@@ -1078,6 +1179,7 @@ def cmd_passwd(site, name, stdin):
     if len(pw) < MIN_PASSWORD:
         sys.exit(f"passwords need at least {MIN_PASSWORD} characters")
     added = site.set_password(name, hash_password(pw))
+    site.password_changed(name)
     print(f"{'added' if added else 'changed'} {name}")
 
 
@@ -1105,6 +1207,11 @@ def main():
                       bool(cfg.get("secure_cookie", False)))
     srv = http.server.ThreadingHTTPServer((host or "0.0.0.0", int(port)), Handler)
     log.info("listening on %s; admins: %s", listen, ", ".join(Handler.app.admins()) or "(none yet)")
+    if site.make_default_admin():
+        log.info("new hub: made admin %s with password %s; it must be changed before mail accounts fetch",
+                 DEFAULT_ADMIN, DEFAULT_PASSWORD)
+    elif site.default_admin_waiting():
+        log.info("admin %s still has the default password", DEFAULT_ADMIN)
     if site.setup_needed():
         log.info("no admin can sign in yet: set one up at /setup?token=%s", site.setup_token())
     else:

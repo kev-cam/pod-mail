@@ -365,7 +365,9 @@ if [ -n "$ADMIN" ]; then
       [ "$(podman inspect -f '{{.State.Running}}' $N-admin 2>/dev/null)" = true ] && break; sleep 1
     done
     sleep 2
-    if [ -s "$SITE/setup/token" ]; then
+    if [ -e "$SITE/setup/default-admin" ]; then
+      echo "== new hub: sign in as admin, password admin (you must change it before mail accounts fetch)"
+    elif [ -s "$SITE/setup/token" ]; then
       echo "== no admin yet: set one up in the browser (the link works once):"
       echo "   http://$ADMIN/setup?token=$(cat "$SITE/setup/token")"
       [ -n "$DESKTOP" ] && echo "   (or attach to the desktop: Firefox opens it there)"

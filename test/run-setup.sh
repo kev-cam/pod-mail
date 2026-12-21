@@ -23,9 +23,10 @@ T=$(mktemp -d); chmod 755 "$T"
 [ "$KEEP" = 1 ] || trap cleanup EXIT
 podman network create $NET >/dev/null
 
-for s in listed open; do mkdir -p "$T/$s"; : > "$T/$s/users"; chmod 644 "$T/$s/users"; done
-printf '# admins\nadmins = ["kc"]\nstore_host = "%s-store"\n' $P > "$T/listed/admin.toml"
-printf 'admins = []\nstore_host = "%s-store"\n' $P > "$T/open/admin.toml"
+for s in listed open fresh; do mkdir -p "$T/$s"; : > "$T/$s/users"; chmod 644 "$T/$s/users"; done
+printf '# admins\nadmins = ["kc"]\ndefault_admin = false\nstore_host = "%s-store"\n' $P > "$T/listed/admin.toml"
+printf 'admins = []\ndefault_admin = false\nstore_host = "%s-store"\n' $P > "$T/open/admin.toml"
+printf 'admins = []\nstore_host = "%s-store"\n' $P > "$T/fresh/admin.toml"
 chmod 644 "$T"/*/admin.toml
 export P T
 
@@ -139,6 +140,47 @@ ok(PW not in logs.stdout + logs.stderr, "no password in the log")
 # a restart with an admin in place makes no key
 start("open")
 ok(not os.path.exists(os.path.join(T, "open", "setup", "token")), "with an admin, a restart makes no key")
+
+# --- hub 3: fresh, default admin: admin / admin, forced change once accounts fetch
+start("fresh")
+F = os.path.join(T, "fresh")
+at = open(os.path.join(F, "admin.toml")).read()
+ok('admins = ["admin"]' in at and imap_ok("admin", "admin"), "a fresh hub gets admin / admin")
+ok(os.path.exists(os.path.join(F, "setup", "default-admin")) and not os.path.exists(os.path.join(F, "setup", "token")),
+   "the default admin is marked; no setup key")
+s, _, d, _ = req("GET", "/login")
+ok("sign in as admin, password admin" in d, "the sign-in page says how to sign in")
+s, loc, _, ck = req("POST", "/login", {"user": "admin", "password": "admin"})
+ok(s == 303 and ck.startswith("mhadmin="), "signs in with the default password")
+s, loc, d, _ = req("GET", "/users", cookie=ck)
+ok(s == 200 and "default password" in d, "no accounts fetching: pages open, with a warning")
+csrf = re.search(r'name=csrf value="([^"]+)"', d).group(1)
+s, loc, _, _ = req("POST", "/accounts/save", {"csrf": csrf, "name": "gm", "host": "imap.example.com", "tls": "ssl",
+                                              "username": "u", "password": "p", "deliver": "admin", "enabled": "yes"}, cookie=ck)
+ok(s == 303 and loc.startswith("/password") and not os.path.exists(os.path.join(F, "accounts.d", "gm.toml")),
+   "turning fetching on is refused while the password is the default")
+os.makedirs(os.path.join(F, "accounts.d"), exist_ok=True)
+with open(os.path.join(F, "accounts.d", "gm.toml"), "w") as fh:
+    fh.write('[[account]]\nname = "gm"\nhost = "imap.example.com"\nusername = "u"\ndeliver = "admin"\n')
+os.chmod(os.path.join(F, "accounts.d", "gm.toml"), 0o644)
+for path in ("/users", "/accounts", "/keys", "/"):
+    s, loc, _, _ = req("GET", path, cookie=ck)
+    ok(s == 303 and loc == "/password", f"an account fetching: {path} goes to the password page")
+s, loc, _, _ = req("POST", "/users/add", {"csrf": csrf, "user": "x", "password": PW, "password2": PW}, cookie=ck)
+ok(s == 303 and loc == "/password" and "x:" not in open(os.path.join(F, "users")).read(), "other forms are refused until it is changed")
+s, _, d, _ = req("GET", "/password", cookie=ck)
+ok(s == 200 and "gm" in d, "the password page names the fetching account")
+s, _, d, _ = req("POST", "/password", {"csrf": csrf, "password": "admin", "password2": "admin"}, cookie=ck)
+ok(s == 400 and imap_ok("admin", "admin"), "the default is not accepted as the new password")
+s, loc, _, _ = req("POST", "/password", {"csrf": csrf, "password": PW, "password2": PW}, cookie=ck)
+ok(s == 303 and loc.startswith("/users") and imap_ok("admin", PW) and not imap_ok("admin", "admin"), "password changed")
+ok(not os.path.exists(os.path.join(F, "setup", "default-admin")), "the default-admin mark is gone")
+s, _, d, _ = req("GET", "/users", cookie=ck)
+ok(s == 200 and "default password" not in d, "the same session goes on, no warning")
+s, _, d, _ = req("GET", "/login")
+ok("password admin" not in d, "the sign-in page no longer offers admin / admin")
+start("fresh")
+ok(imap_ok("admin", PW), "a restart does not reset the admin's password")
 print("ALL PASS" if not fail else "SOME FAILED")
 sys.exit(fail)
 PY

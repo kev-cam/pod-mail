@@ -132,7 +132,12 @@ directory read-write and a secrets volume that the fetcher mounts read-only.
   failures from one address within ten minutes lock that address out for
   up to ten minutes.
   Forms carry a CSRF token and cross-site posts are refused.
-- The first admin is set up in the browser. While no admin can sign in, the
+- A fresh hub has the admin `admin`, password `admin` (a mail user, added
+  to `admin.toml`). Signed in with that password, every page warns; once any
+  mail account fetches, every page sends you to **Password** until it is
+  changed, and fetching cannot be turned on before then. `default_admin =
+  false` in `admin.toml` turns this off, for the setup link below.
+- Without the default admin, the first admin is set up in the browser. While no admin can sign in, the
   service keeps a one-time key (`SITE/setup/token`, mode 600) and serves
   `/setup?token=KEY`, where the admin's name (one listed in `admin.toml`, or
   any name, then added there) and password are chosen; it signs straight
