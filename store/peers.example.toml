@@ -19,8 +19,15 @@ users = "same"
 # An existing Dovecot server (2.3 or 2.4) whose logins differ from hub users.
 # Only the users listed are synced with it. The peer login is not a login on
 # the hub.
+#
+# direction = "pull" (default "both") keeps the hub a read-only copy of this
+# server: mail, flags and deletes come from it, nothing is ever written to it.
+# Whatever is done to those users on the hub is undone (the hub's Maildir is
+# kept aside as Maildir.before-pull-<peer>-<time>, never deleted), so do not
+# deliver to them or use them over IMAP on the hub while this is set.
 [[peer]]
 name = "oldserver"
 host = "192.0.2.10"
+direction = "pull"
 password_file = "/run/secrets/oldserver-doveadm"
 users = { kc = "kevin" }

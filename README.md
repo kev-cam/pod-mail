@@ -10,7 +10,7 @@ SimGuru email agent and for other mail-driven tools.
 | Step | What | State |
 |---|---|---|
 | 1 | Store (Dovecot 2.4 + Sieve), push fetcher, test harness | **done** |
-| 1b | Peer sync: several hubs, and an existing Dovecot server, kept identical | **done** |
+| 1b | Peer sync: several hubs, and an existing Dovecot server, kept identical (two-way or pull) | **done** |
 | 2 | Outgoing through the Comcast relay with DKIM; optional SMTP/SMTPS intake; DNS tools | next |
 | 3 | Webmail (Roundcube), Thunderbird over Xpra, HTTPS front door | |
 | 4 | Attachments split out, served over HTTPS by message id | |
@@ -96,10 +96,27 @@ password (2.3 syntax):
       }
     }
 
+A peer with `direction = "pull"` is copied one way: the hub becomes an exact
+copy of it (`doveadm backup -R`) and nothing is written to it. Use it to run
+beside a server that must not be changed. Writes on the hub to the users it
+maps are undone; the hub's Maildir is kept aside, never deleted.
+
 The doveadm password gives full access to every mailbox on that server, and
 the protocol is plain text unless `tls = "tls"` is used. Keep port 12345 to
 the LAN (block it at the edge, IPv6 included); between sites use TLS or a
 tunnel.
+
+## Deploy
+
+    deploy/install.sh SITE_DIR --start
+
+builds the store image and installs it as rootless Podman Quadlet services
+of the current user (`systemctl --user`): `mailhub-store`, plus
+`mailhub-peersync` when SITE_DIR has a `peers.toml`. It refuses to install
+when a peer's secret is missing or the config does not validate, and it
+never reads a secret. IMAP is published on 127.0.0.1:10143
+(`MAILHUB_IMAP_PUBLISH`). Run `loginctl enable-linger` once so the services
+run without a login. Run it again after `git pull` to update.
 
 ## Test
 
@@ -120,6 +137,13 @@ peer, changes made on the 2.3 server arrive with the timer, deletes spread,
 unmapped users stay off that server, the peer login is no hub user, the hubs
 carry on while a peer is down and it catches up afterwards, a restart does
 not repeat the full sync, and all three end identical.
+
+    bash test/run-pull.sh         # one-way pull from a server
+
+One hub pulling from `test/nas3sim`. Checks: the first pull makes an exact
+copy (folders, flags) even while the server is down at first, the hub's
+earlier mail is kept aside, changes on the server arrive, changes on the
+hub are undone, and the server's files are never touched.
 
 ## Licence
 
