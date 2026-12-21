@@ -49,7 +49,45 @@ for v in mail state secrets; do podman volume create $P-$v >/dev/null; done
 podman run -d --name $P-upstream --network $NET -v "$T/up:/etc/mailhub:z" localhost/mailhub-store:dev >/dev/null
 podman run -d --name $P-store --network $NET -v "$T/hub:/etc/mailhub:z" -v $P-mail:/srv/mail \
   -p 127.0.0.1:10145:143 localhost/mailhub-store:dev >/dev/null
+# a desktop home with a Thunderbird profile, for the import page
+mkdir -p "$T/dhome/.thunderbird/abc.default"
+cat > "$T/dhome/.thunderbird/abc.default/prefs.js" <<'PREFS'
+// Mozilla User Preferences
+user_pref("mail.account.account1.identities", "id1");
+user_pref("mail.account.account1.server", "server1");
+user_pref("mail.account.account2.identities", "id2");
+user_pref("mail.account.account2.server", "server2");
+user_pref("mail.identity.id1.useremail", "me@example.org");
+user_pref("mail.identity.id2.useremail", "me.test@gmail.com");
+user_pref("mail.server.server1.hostname", "mail.example.org");
+user_pref("mail.server.server1.name", "me@example.org");
+user_pref("mail.server.server1.port", 993);
+user_pref("mail.server.server1.socketType", 3);
+user_pref("mail.server.server1.type", "imap");
+user_pref("mail.server.server1.userName", "me@example.org");
+user_pref("mail.server.server2.authMethod", 10);
+user_pref("mail.server.server2.hostname", "imap.gmail.com");
+user_pref("mail.server.server2.name", "me.test@gmail.com");
+user_pref("mail.server.server2.port", 993);
+user_pref("mail.server.server2.socketType", 3);
+user_pref("mail.server.server2.type", "imap");
+user_pref("mail.server.server2.userName", "me.test@gmail.com");
+user_pref("mail.server.server3.hostname", "pop.example.net");
+user_pref("mail.server.server3.port", 1995);
+user_pref("mail.server.server3.socketType", 3);
+user_pref("mail.server.server3.type", "pop3");
+user_pref("mail.server.server3.userName", "popper");
+user_pref("mail.server.server4.hostname", "Local Folders");
+user_pref("mail.server.server4.type", "none");
+user_pref("mail.server.server5.hostname", "lan.example.net");
+user_pref("mail.server.server5.port", 1143);
+user_pref("mail.server.server5.socketType", 2);
+user_pref("mail.server.server5.type", "imap");
+user_pref("mail.server.server5.userName", "kc");
+PREFS
+chmod -R a+rX "$T/dhome"
 podman run -d --name $P-admin --network $NET -v "$T/hub:/etc/mailhub:z" \
+  -v "$T/dhome:/var/lib/mailhub/desktop-home:ro,z" \
   -v $P-secrets:/var/lib/mailhub/secrets -p 127.0.0.1:10180:8080 localhost/mailhub-store:dev admin >/dev/null
 podman run -d --name $P-fetch --network $NET -v "$T/hub:/etc/mailhub:ro,z" -v $P-state:/state:U \
   -v $P-secrets:/var/lib/mailhub/secrets:ro localhost/mailhub-fetch:dev >/dev/null
@@ -63,7 +101,7 @@ up_msg a1 "waiting before the account exists"
 export P T
 
 python3 - <<'PY'
-import http.client, os, re, subprocess, sys, time, urllib.parse, imaplib
+import html, http.client, os, re, subprocess, sys, time, urllib.parse, imaplib
 P, T = os.environ["P"], os.environ["T"]
 fail = 0
 def ok(c, what):
@@ -75,7 +113,7 @@ def ok(c, what):
 class Web:
     def __init__(self):
         self.cookie = None
-    def req(self, method, path, form=None, headers=None):
+    def req(self, method, path, form=None, headers=None, raw=None):
         c = http.client.HTTPConnection("127.0.0.1", 10180, timeout=30)
         h = dict(headers or {})
         if self.cookie:
@@ -84,6 +122,8 @@ class Web:
         if form is not None:
             body = urllib.parse.urlencode(form)
             h["Content-Type"] = "application/x-www-form-urlencoded"
+        if raw is not None:
+            body = raw
         c.request(method, path, body, h)
         r = c.getresponse()
         data = r.read().decode()
@@ -247,6 +287,42 @@ ok("Removed " + kfp("k-rsa") in d and rsa.split()[1] not in ak() and rsa.split()
    "key removed, and remembered so install.sh does not copy it in again")
 s, _, d = w.post("/keys/add", {"keys": rsa})
 ok("Added 1 key." in d and rsa.split()[1] not in open(os.path.join(kd, "removed")).read(), "adding it back clears the removal")
+
+# --- import from Thunderbird
+with open(os.path.join(T, "hub", "accounts.d", "lan.toml"), "w") as fh:
+    fh.write('[[account]]\nname = "lan"\nenabled = false\nhost = "lan.example.net"\nusername = "kc"\ndeliver = "kc"\n')
+s, _, d = w.req("GET", "/accounts")
+ok("/accounts/import" in d, "the Accounts page links to the import")
+s, _, d = w.req("GET", "/accounts/import")
+ok(s == 200 and "profile abc.default" in d and "me@example.org @ mail.example.org" in d,
+   "the desktop's Thunderbird profile is read")
+ok("POP3" in d and "Local Folders" not in d, "POP3 is listed as not imported; Local Folders left out")
+ok(d.count("already here") == 1, "an account already on the hub is marked")
+links = re.findall(r'href="(/accounts/edit\?import[^"]+)"', d)
+ok(len(links) == 2, f"two accounts to add ({len(links)})")
+gm = [l for l in links if "gmail" in l]
+s, _, d = w.req("GET", html.unescape(gm[0]) if gm else "/")
+ok(s == 200 and 'value="imap.gmail.com"' in d and 'value="me.test@gmail.com"' in d and "app password" in d
+   and "Add an account" in d, "Add… fills in the new-account form, with the app-password note for OAuth")
+ok(re.search(r"name=name value='me\.test-at-gmail\.com'", d) is not None, "a name is suggested from the address")
+s, _, d = w.req("GET", "/accounts/edit?import=1&name=x&host=h&note=<b>evil</b>")
+ok("evil" not in d, "the form's note is the hub's own, not taken from the link")
+# an uploaded prefs.js
+pj = open(os.path.join(T, "dhome", ".thunderbird", "abc.default", "prefs.js"), "rb").read()
+def upload(data, csrf):
+    b = "----mhtest"
+    body = (f"--{b}\r\nContent-Disposition: form-data; name=\"csrf\"\r\n\r\n{csrf}\r\n"
+            f"--{b}\r\nContent-Disposition: form-data; name=\"prefs\"; filename=\"prefs.js\"\r\n"
+            f"Content-Type: application/javascript\r\n\r\n").encode() + data + f"\r\n--{b}--\r\n".encode()
+    return w.req("POST", "/accounts/import", None, {"Content-Type": f"multipart/form-data; boundary={b}",
+                 "Content-Length": str(len(body)), "Origin": "http://127.0.0.1:10180"}, body)
+s, _, d = upload(pj, w.csrf())
+ok(s == 200 and "uploaded file" in d and "lan.example.net:1143" in d, "an uploaded prefs.js is read")
+s, _, d = upload(b"not prefs", w.csrf())
+ok("no mail accounts in that file" in d, "a file with no accounts is reported")
+s, _, d = upload(pj, "wrong")
+ok(s == 403, "an upload without the CSRF token is refused")
+os.unlink(os.path.join(T, "hub", "accounts.d", "lan.toml"))
 
 s, _, _ = w.post("/logout", {})
 s, loc, _ = w.req("GET", "/users")

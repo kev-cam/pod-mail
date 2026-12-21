@@ -211,6 +211,7 @@ Network=$N.network
 NetworkAlias=admin
 Volume=$SITE:/etc/mailhub:z
 Volume=$N-secrets.volume:/var/lib/mailhub/secrets
+${DESKTOP:+Volume=$N-desktop-home.volume:/var/lib/mailhub/desktop-home:ro}
 PublishPort=$ADMIN:8080
 Environment=MAILHUB_DESKTOP=$DESKTOP
 Exec=admin

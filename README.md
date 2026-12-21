@@ -137,6 +137,13 @@ directory read-write and a secrets volume that the fetcher mounts read-only.
   mail account fetches, every page sends you to **Password** until it is
   changed, and fetching cannot be turned on before then. `default_admin =
   false` in `admin.toml` turns this off, for the setup link below.
+- **Accounts → Import from Thunderbird** lists the mail accounts in the
+  desktop's Thunderbird profiles (its home is mounted read-only into the
+  admin service), or in an uploaded `prefs.js` from any Thunderbird. Only
+  settings are read (server, security, login), never Thunderbird's saved
+  passwords; **Add…** fills in the new-account form, and the password is
+  entered there. POP3 accounts are listed but not imported (the fetcher
+  speaks IMAP); for OAuth accounts (Gmail) use an app password.
 - Without the default admin, the first admin is set up in the browser. While no admin can sign in, the
   service keeps a one-time key (`SITE/setup/token`, mode 600) and serves
   `/setup?token=KEY`, where the admin's name (one listed in `admin.toml`, or

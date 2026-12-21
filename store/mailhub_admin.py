@@ -41,6 +41,9 @@ Copyright (c) 2026 D. Kevin Cameron. Licensed under GPLv3; see LICENSE.
 """
 import argparse
 import base64
+import email.parser
+import email.policy
+import glob
 import fcntl
 import getpass
 import hashlib
@@ -63,6 +66,9 @@ import urllib.parse
 log = logging.getLogger("mailhub-admin")
 SITE = os.environ.get("MAILHUB_SITE", "/etc/mailhub")
 SECRETS = os.environ.get("MAILHUB_SECRETS", "/var/lib/mailhub/secrets")
+# the desktop's home (read-only), for importing Thunderbird's account settings
+DESKTOP_HOME = os.environ.get("MAILHUB_DESKTOP_HOME", "/var/lib/mailhub/desktop-home")
+MAX_UPLOAD = 4 * 1024 * 1024
 FETCHER_UID = 5001
 USER_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 ACCT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -522,6 +528,64 @@ button{padding:.35em .9em;cursor:pointer} .inline{display:inline}
 """
 
 
+PREF_RE = re.compile(r'^\s*user_pref\("([^"\\]+)",\s*(.*)\);\s*$')
+TB_TLS = {3: "ssl", 2: "starttls", 1: "starttls", 0: "none"}
+
+
+def parse_tb_prefs(text):
+    """Thunderbird's prefs.js -> its incoming servers, settings only (no
+    passwords: those are in logins.json, which is never read). Each is a dict:
+    key, type, label, host, port, tls, username, email, oauth."""
+    prefs = {}
+    for line in text.splitlines():
+        m = PREF_RE.match(line)
+        if not m:
+            continue
+        try:
+            prefs[m.group(1)] = json.loads(m.group(2))
+        except ValueError:
+            continue
+    servers = {}
+    for k, v in prefs.items():
+        m = re.match(r"^mail\.server\.([A-Za-z0-9_]+)\.([A-Za-z]+)$", k)
+        if m:
+            servers.setdefault(m.group(1), {})[m.group(2)] = v
+    email_of = {}                       # server key -> the account's first identity's address
+    for k, v in prefs.items():
+        m = re.match(r"^mail\.account\.([A-Za-z0-9_]+)\.server$", k)
+        if m and isinstance(v, str):
+            ids = str(prefs.get(f"mail.account.{m.group(1)}.identities", "")).split(",")
+            addr = prefs.get(f"mail.identity.{ids[0].strip()}.useremail") if ids and ids[0].strip() else None
+            if addr:
+                email_of[v] = addr
+    out = []
+    for key in sorted(servers, key=lambda x: (len(x), x)):
+        sv = servers[key]
+        typ = sv.get("type")
+        if typ not in ("imap", "pop3") or not sv.get("hostname"):
+            continue                    # Local Folders, feeds, news
+        tls = TB_TLS.get(sv.get("socketType", 0), "none")
+        port = sv.get("port")
+        std = {"imap": {"ssl": 993}, "pop3": {"ssl": 995}}.get(typ, {}).get(tls, 143 if typ == "imap" else 110)
+        out.append({"key": key, "type": typ, "label": str(sv.get("name", "")), "host": str(sv["hostname"]),
+                    "port": port if isinstance(port, int) and port != std else None, "tls": tls,
+                    "username": str(sv.get("userName", "")), "email": email_of.get(key, ""),
+                    "oauth": sv.get("authMethod") == 10})
+    return out
+
+
+def account_name_for(s, taken):
+    """A free account name from the Thunderbird label, address or host."""
+    base = s.get("email") or s.get("label") or s["host"]
+    base = re.sub(r"[^A-Za-z0-9._-]+", "-", base.replace("@", "-at-")).strip("-._")[:56] or "account"
+    if not base[0].isalnum():
+        base = "a" + base
+    name, n = base, 2
+    while name in taken:
+        name, n = f"{base}-{n}", n + 1
+    return name
+
+
 def esc(v):
     return html.escape(str(v), quote=True)
 
@@ -626,6 +690,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
         raw = self.rfile.read(n).decode("utf-8", "replace")
         return {k: v[0] for k, v in urllib.parse.parse_qs(raw, keep_blank_values=True).items()}
 
+    def multipart(self):
+        """A multipart/form-data form: {name: str, or bytes for a file}."""
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > MAX_UPLOAD:
+            raise ValueError("file too large")
+        ctype = self.headers.get("Content-Type", "")
+        if not ctype.startswith("multipart/form-data"):
+            raise ValueError("expected a file upload")
+        raw = self.rfile.read(n)
+        msg = email.parser.BytesParser(policy=email.policy.HTTP).parsebytes(
+            b"Content-Type: " + ctype.encode("latin-1") + b"\r\n\r\n" + raw)
+        out = {}
+        for part in msg.iter_parts():
+            name = part.get_param("name", header="content-disposition")
+            if not name:
+                continue
+            data = part.get_payload(decode=True) or b""
+            out[name] = data if part.get_filename() is not None else data.decode("utf-8", "replace")
+        return out
+
     def page(self, title, body, sess=None, active="", msg=None, code=200):
         nav = ""
         if sess:
@@ -698,7 +782,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/accounts":
             return self.accounts_page(sess)
         if path == "/accounts/edit":
-            return self.account_page(sess, self.query().get("name"))
+            q = self.query()
+            if q.get("import"):         # a new account filled in from Thunderbird's settings
+                v = {k: q[k] for k in ("name", "host", "tls", "port", "username") if q.get(k)}
+                note = ("From Thunderbird: enter the password, choose who it delivers to, "
+                        "then Test sign-in and Save.")
+                if q.get("oauth"):
+                    note += (" Thunderbird signs in to this one with the provider's web sign-in (OAuth): "
+                             "here use an app password (for Gmail: Google Account → Security → App passwords).")
+                return self.account_page(sess, None, values=v, msg=("ok", note))
+            return self.account_page(sess, q.get("name"))
+        if path == "/accounts/import":
+            return self.import_page(sess)
         if path == "/keys":
             return self.keys_page(sess)
         self.send(404, "not found", "text/plain")
@@ -708,7 +803,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not self.same_origin():
             return self.send(403, "cross-site request refused", "text/plain")
         try:
-            f = self.form()
+            f = self.multipart() if path == "/accounts/import" else self.form()
         except ValueError as e:
             return self.send(413, str(e), "text/plain")
         if path == "/login":
@@ -735,6 +830,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                   "/users/delete": lambda: self.user_delete(f, sess),
                   "/accounts/save": lambda: self.account_save(f, sess),
                   "/accounts/delete": lambda: self.account_delete(f),
+                  "/accounts/import": lambda: self.import_page(sess, f),
                   "/keys/add": lambda: self.key_add(f),
                   "/keys/delete": lambda: self.key_delete(f)}
         if path not in routes:
@@ -975,8 +1071,77 @@ a mail user (a mail login, never a system account), and signs in here with this 
         body = f"""<h1>Outside mail accounts</h1>
 <table><tr><th>Account</th><th>Login</th><th>Folders</th><th>Delivers to</th><th>Fetching</th><th></th></tr>
 {rows or '<tr><td colspan=6>No accounts yet.</td></tr>'}</table>
-<p class=muted>The fetcher picks up a change within a few seconds. <a href="/accounts/edit">Add an account</a></p>"""
+<p class=muted>The fetcher picks up a change within a few seconds. <a href="/accounts/edit">Add an account</a>
+· <a href="/accounts/import">Import from Thunderbird</a></p>"""
         self.page("Accounts", body, sess, "/accounts", self.msg_from_query())
+
+    def desktop_profiles(self):
+        """[(label, prefs.js path)] for the Thunderbird profiles in the desktop."""
+        out = []
+        for pj in sorted(glob.glob(os.path.join(DESKTOP_HOME, ".thunderbird", "*", "prefs.js"))):
+            out.append((os.path.basename(os.path.dirname(pj)), pj))
+        return out
+
+    def import_page(self, sess, f=None):
+        found, msg, code = [], None, 200
+        site = self.app.site
+        if f is not None:                       # an uploaded prefs.js
+            data = f.get("prefs")
+            if not isinstance(data, bytes) or not data.strip():
+                msg, code = ("err", "choose Thunderbird's prefs.js to upload"), 400
+            else:
+                found = [("uploaded file", parse_tb_prefs(data.decode("utf-8", "replace")))]
+                if not found[0][1]:
+                    msg = ("err", "no mail accounts in that file: is it a Thunderbird prefs.js?")
+        else:
+            for label, pj in self.desktop_profiles():
+                try:
+                    with open(pj, encoding="utf-8", errors="replace") as fh:
+                        found.append((f"this hub's desktop, profile {label}", parse_tb_prefs(fh.read())))
+                except OSError as e:
+                    found.append((f"profile {label}", []))
+                    log.info("cannot read %s: %s", pj, e)
+        have = {(a.get("host", "").lower(), a.get("username", "").lower()) for a, _ in site.accounts()}
+        taken = {a.get("name") for a, _ in site.accounts()}
+        sections = ""
+        for where, servers in found:
+            rows = ""
+            for sv in servers:
+                who = esc(sv["username"]) + " @ " + esc(sv["host"]) + (f":{sv['port']}" if sv["port"] else "")
+                label = esc(sv["label"] or sv["email"])
+                if sv["type"] != "imap":
+                    act, note = "<span class=muted>not imported</span>", "POP3: the hub fetches over IMAP only"
+                elif (sv["host"].lower(), sv["username"].lower()) in have:
+                    act, note = "<span class=muted>already here</span>", ""
+                else:
+                    name = account_name_for(sv, taken)
+                    taken.add(name)
+                    note = ("Thunderbird signs in with the provider's web sign-in (OAuth); "
+                            "here use an app password" if sv["oauth"] else "")
+                    q = {"import": 1, "name": name, "host": sv["host"], "tls": sv["tls"],
+                         "username": sv["username"]}
+                    if sv["oauth"]:
+                        q["oauth"] = 1
+                    if sv["port"]:
+                        q["port"] = sv["port"]
+                    act = f'<a href="/accounts/edit?{esc(urllib.parse.urlencode(q))}">Add…</a>'
+                rows += (f"<tr><td><b>{label}</b></td><td>{who}</td><td>{esc(sv['tls'])}</td>"
+                         f"<td class=muted>{esc(note)}</td><td>{act}</td></tr>")
+            sections += (f"<h2>{esc(where)}</h2><table><tr><th>Account</th><th>Login</th><th>Security</th>"
+                         f"<th></th><th></th></tr>{rows or '<tr><td colspan=5>No mail accounts.</td></tr>'}</table>")
+        if f is None and not found:
+            sections = "<p class=muted>No Thunderbird profile in this hub's desktop.</p>"
+        body = f"""<h1>Import from Thunderbird</h1>
+<p>Only the settings are read (server, security, login), never Thunderbird's saved passwords:
+each account is added with its own password here, which the fetcher keeps.</p>
+{sections}
+<h2>From another Thunderbird</h2>
+<form method=post action="/accounts/import" enctype="multipart/form-data"><fieldset>
+<input type=hidden name=csrf value="{esc(sess['csrf'])}">
+<label><span>prefs.js</span><input type=file name=prefs accept=".js" required></label>
+<p class=muted>It is in the Thunderbird profile folder (Help → Troubleshooting Information → Profile Folder).</p>
+<button>Read it</button></fieldset></form>"""
+        self.page("Import", body, sess, "/accounts", msg, code)
 
     def account_page(self, sess, name, values=None, msg=None):
         site = self.app.site
