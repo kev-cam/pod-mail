@@ -62,6 +62,7 @@ import threading
 import time
 import tomllib
 import urllib.parse
+import urllib.request
 
 log = logging.getLogger("mailhub-admin")
 SITE = os.environ.get("MAILHUB_SITE", "/etc/mailhub")
@@ -69,6 +70,13 @@ SECRETS = os.environ.get("MAILHUB_SECRETS", "/var/lib/mailhub/secrets")
 # the desktop's home (read-only), for importing Thunderbird's account settings
 DESKTOP_HOME = os.environ.get("MAILHUB_DESKTOP_HOME", "/var/lib/mailhub/desktop-home")
 MAX_UPLOAD = 4 * 1024 * 1024
+# Google sign-in (OAuth 2.0 for installed apps, loopback redirect, PKCE).
+# The client is the admin's own (Google Cloud console, "Desktop app");
+# its id is in SITE/google.toml, its secret beside the accounts' secrets.
+GOOGLE_AUTH_URI = "https://accounts.google.com/o/oauth2/v2/auth"
+GOOGLE_TOKEN_URI = "https://oauth2.googleapis.com/token"
+GOOGLE_SCOPE = "https://mail.google.com/ openid email"
+GOOGLE_SECRET_NAME = ".google-client-secret"     # not a valid account name
 FETCHER_UID = 5001
 USER_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 ACCT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -213,6 +221,43 @@ class Site:
 
     def secret_path(self, name):
         return os.path.join(self.secrets, name)
+
+    def google_cfg(self):
+        """{client_id, auth_uri, token_uri, client_secret} or {} if not set up."""
+        try:
+            with open(os.path.join(self.root, "google.toml"), "rb") as f:
+                cfg = tomllib.load(f)
+        except (FileNotFoundError, tomllib.TOMLDecodeError):
+            return {}
+        if not cfg.get("client_id"):
+            return {}
+        try:
+            with open(self.secret_path(GOOGLE_SECRET_NAME), encoding="utf-8") as f:
+                cfg["client_secret"] = f.read().strip()
+        except FileNotFoundError:
+            cfg["client_secret"] = ""
+        cfg.setdefault("auth_uri", GOOGLE_AUTH_URI)
+        cfg.setdefault("token_uri", GOOGLE_TOKEN_URI)
+        return cfg
+
+    def save_google(self, client_id, secret=None):
+        path = os.path.join(self.root, "google.toml")
+        keep = {}
+        try:
+            with open(path, "rb") as f:
+                keep = {k: v for k, v in tomllib.load(f).items() if k in ("auth_uri", "token_uri")}
+        except (FileNotFoundError, tomllib.TOMLDecodeError):
+            pass
+        text = ("# Google sign-in: your OAuth client (written by mailhub-admin); its secret is\n"
+                "# kept with the accounts' secrets\n" + f"client_id = {toml_value(client_id)}\n" +
+                "".join(f"{k} = {toml_value(v)}\n" for k, v in keep.items()))
+        with self.lock():
+            if secret:
+                os.makedirs(self.secrets, exist_ok=True)
+                os.chown(self.secrets, FETCHER_UID, FETCHER_UID)
+                os.chmod(self.secrets, 0o700)
+                self.write_atomic(self.secret_path(GOOGLE_SECRET_NAME), secret, mode=0o400, uid=FETCHER_UID)
+            self.write_atomic(path, text)
 
     def save_account(self, acct, password=None):
         name = acct["name"]
@@ -436,7 +481,7 @@ def toml_value(v):
     raise TypeError(type(v))
 
 
-ACCOUNT_KEYS = ("name", "enabled", "host", "port", "tls", "tls_verify", "username",
+ACCOUNT_KEYS = ("name", "enabled", "host", "port", "tls", "tls_verify", "username", "auth",
                 "password_file", "folders", "deliver", "after", "initial", "idle", "poll_seconds")
 
 
@@ -457,8 +502,47 @@ def hash_password(pw):
     return out
 
 
-def imap_login(host, port, user, pw, tls="none", verify=True, list_folders=False, timeout=15):
-    """Log in; return the folder names when asked. Raises on failure."""
+class GoogleAuthError(Exception):
+    pass
+
+
+def google_token_request(cfg, fields, timeout=20):
+    """POST to Google's token endpoint; the JSON reply. GoogleAuthError on refusal."""
+    body = urllib.parse.urlencode(dict(fields, client_id=cfg["client_id"],
+                                       client_secret=cfg.get("client_secret", ""))).encode()
+    req = urllib.request.Request(cfg.get("token_uri", GOOGLE_TOKEN_URI), body,
+                                 {"Content-Type": "application/x-www-form-urlencoded"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        try:
+            err = json.loads(e.read())
+            raise GoogleAuthError(f"{err.get('error', e.code)}: {err.get('error_description', '')}".rstrip(": "))
+        except ValueError:
+            raise GoogleAuthError(f"token endpoint said {e.code}")
+
+
+def google_access_token(cfg, refresh_token):
+    return google_token_request(cfg, {"grant_type": "refresh_token", "refresh_token": refresh_token})["access_token"]
+
+
+def jwt_claims(token):
+    """The claims of a JWT received straight from Google over TLS (not verified)."""
+    try:
+        part = token.split(".")[1]
+        return json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+    except (IndexError, ValueError):
+        return {}
+
+
+def xoauth2(user, access_token):
+    return f"user={user}\x01auth=Bearer {access_token}\x01\x01".encode()
+
+
+def imap_login(host, port, user, pw, tls="none", verify=True, list_folders=False, timeout=15, oauth_token=None):
+    """Log in (with a password, or XOAUTH2 with oauth_token); return the
+    folder names when asked. Raises on failure."""
     ctx = ssl.create_default_context()
     if not verify:
         ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
@@ -469,7 +553,10 @@ def imap_login(host, port, user, pw, tls="none", verify=True, list_folders=False
         if tls == "starttls":
             m.starttls(ssl_context=ctx)
     try:
-        m.login(user, pw)
+        if oauth_token:
+            m.authenticate("XOAUTH2", lambda _: xoauth2(user, oauth_token))
+        else:
+            m.login(user, pw)
         folders = []
         if list_folders:
             typ, data = m.list()
@@ -509,6 +596,7 @@ SHOW_JS = """document.querySelectorAll("form").forEach(function (form) {
 """
 
 CSS = """
+.hint{margin:.1em 0 .6em 11em;font-size:.9em} .hint:not(.muted){background:#fff7d6;padding:.4em .6em;border-radius:4px}
 .pwtoggle{margin-left:.4em;padding:.15em .6em;font-size:.85em}
 body{font:15px/1.45 system-ui,sans-serif;margin:0;background:#f6f7f9;color:#1d2330}
 header{background:#1d2330;color:#fff;padding:.6em 1.2em;display:flex;gap:1.5em;align-items:center}
@@ -650,7 +738,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     # --- plumbing
     def log_message(self, fmt, *args):
-        log.info("%s %s", self.client_address[0], fmt % args)
+        # the code Google sends back is not logged
+        line = re.sub(r"([?&](?:code|state)=)[^&\s\"]+", r"\1…", fmt % args)
+        log.info("%s %s", self.client_address[0], line)
 
     def session(self):
         for part in self.headers.get("Cookie", "").split(";"):
@@ -787,13 +877,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 v = {k: q[k] for k in ("name", "host", "tls", "port", "username") if q.get(k)}
                 note = ("From Thunderbird: enter the password, choose who it delivers to, "
                         "then Test sign-in and Save.")
-                if q.get("oauth"):
+                if q.get("oauth") and self.app.site.google_cfg():
+                    v["auth"] = "google"
+                    note += (" Thunderbird signs in to this one with Google's web sign-in: Sign-in is set to "
+                             "Google; use Save and sign in with Google, or switch to a password for an app password.")
+                elif q.get("oauth"):
                     note += (" Thunderbird signs in to this one with the provider's web sign-in (OAuth): "
                              "here use an app password (for Gmail: Google Account → Security → App passwords).")
                 return self.account_page(sess, None, values=v, msg=("ok", note))
             return self.account_page(sess, q.get("name"))
         if path == "/accounts/import":
             return self.import_page(sess)
+        if path == "/accounts/google":
+            return self.google_page(sess, self.msg_from_query())
+        if path == "/oauth/google/callback":
+            return self.google_callback(sess)
         if path == "/keys":
             return self.keys_page(sess)
         self.send(404, "not found", "text/plain")
@@ -831,6 +929,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                   "/accounts/save": lambda: self.account_save(f, sess),
                   "/accounts/delete": lambda: self.account_delete(f),
                   "/accounts/import": lambda: self.import_page(sess, f),
+                  "/accounts/google/save": lambda: self.google_save(f),
                   "/keys/add": lambda: self.key_add(f),
                   "/keys/delete": lambda: self.key_delete(f)}
         if path not in routes:
@@ -872,7 +971,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         default_pw = user == DEFAULT_ADMIN and pw == DEFAULT_PASSWORD
         sid = self.app.sessions.new(user, default_pw)
         log.info("sign-in %s from %s%s", user, ip, " (default password)" if default_pw else "")
-        cookie = f"mhadmin={sid}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_SECONDS}"
+        cookie = f"mhadmin={sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_SECONDS}"
         if self.app.secure_cookie:
             cookie += "; Secure"
         self.redirect("/users", [("Set-Cookie", cookie)])
@@ -934,7 +1033,7 @@ a mail user (a mail login, never a system account), and signs in here with this 
         site.drop_setup_token()
         log.info("first admin %s set up from %s", name, ip)
         sid = self.app.sessions.new(name)
-        cookie = f"mhadmin={sid}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_SECONDS}"
+        cookie = f"mhadmin={sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_SECONDS}"
         if self.app.secure_cookie:
             cookie += "; Secure"
         q = urllib.parse.urlencode({"k": "ok", "m": f"Welcome, {name}: you are this hub's admin."})
@@ -1072,8 +1171,112 @@ a mail user (a mail login, never a system account), and signs in here with this 
 <table><tr><th>Account</th><th>Login</th><th>Folders</th><th>Delivers to</th><th>Fetching</th><th></th></tr>
 {rows or '<tr><td colspan=6>No accounts yet.</td></tr>'}</table>
 <p class=muted>The fetcher picks up a change within a few seconds. <a href="/accounts/edit">Add an account</a>
-· <a href="/accounts/import">Import from Thunderbird</a></p>"""
+· <a href="/accounts/import">Import from Thunderbird</a> · <a href="/accounts/google">Google sign-in</a></p>"""
         self.page("Accounts", body, sess, "/accounts", self.msg_from_query())
+
+    # --- Google sign-in
+    def google_page(self, sess, msg=None, code=200):
+        cfg = self.app.site.google_cfg()
+        port = (self.headers.get("Host", "").rpartition(":")[2] or "8080")
+        state = ("<p class=ok>Set up: client <code>" + esc(cfg["client_id"]) + "</code>" +
+                 ("" if cfg.get("client_secret") else " (no secret stored yet)") + ".</p>") if cfg else ""
+        body = f"""<h1>Google sign-in</h1>{state}
+<p>For Gmail accounts that cannot have an app password. Google needs an OAuth client of your own (free):</p>
+<ol>
+<li>At <a href="https://console.cloud.google.com/projectcreate" target=_blank rel=noopener>Google Cloud console</a>, make a project (any name).</li>
+<li><a href="https://console.cloud.google.com/auth/branding" target=_blank rel=noopener>Google Auth Platform → Branding</a>:
+ app name (say <i>mailhub</i>), your address; <b>Audience</b>: External, and add your Gmail address under <b>Test users</b>.</li>
+<li><a href="https://console.cloud.google.com/auth/clients" target=_blank rel=noopener>Clients → Create client</a>:
+ type <b>Desktop app</b>. Copy its client ID and secret into the form below.</li>
+</ol>
+<p class=muted>While the app's audience is in testing, Google ends the sign-in after 7 days: sign in again then
+(edit the account → Save and sign in with Google). Google returns to this computer's own address, so sign in
+from a browser on the hub's machine (http://127.0.0.1:{esc(port)}/) or in the desktop.</p>
+<form method=post action="/accounts/google/save"><fieldset>
+<input type=hidden name=csrf value="{esc(sess['csrf'])}">
+<label><span>Client ID</span><input type=text name=client_id value="{esc(cfg.get('client_id', ''))}" required size=60 autocomplete=off></label>
+<label><span>Client secret</span><input type=password name=client_secret autocomplete=new-password>
+ <span class=muted>{'leave empty to keep the stored one' if cfg.get('client_secret') else ''}</span></label>
+<button>Save</button></fieldset></form>"""
+        self.page("Google sign-in", body, sess, "/accounts", msg, code)
+
+    def google_save(self, f):
+        cid = f.get("client_id", "").strip()
+        sec = f.get("client_secret", "").strip()
+        if not re.match(r"^[A-Za-z0-9._-]{8,200}$", cid):
+            return self.flash("/accounts/google", "err", "that does not look like a client ID")
+        if any(c in sec for c in "\r\n\"\\"):
+            return self.flash("/accounts/google", "err", "that does not look like a client secret")
+        try:
+            self.app.site.save_google(cid, sec or None)
+        except OSError as e:
+            return self.flash("/accounts/google", "err", f"cannot save: {e}")
+        log.info("Google sign-in client set")
+        self.flash("/accounts/google", "ok", "Saved. Now edit a Gmail account: Sign-in: Google, then Save and sign in with Google.")
+
+    def loopback_base(self):
+        """http://127.0.0.1:PORT as the browser used it, or None if not this machine's own address."""
+        host = self.headers.get("Host", "")
+        name = host.rsplit(":", 1)[0] if not host.endswith("]") else host
+        if name in ("127.0.0.1", "localhost", "[::1]"):
+            return f"http://{host}"
+        return None
+
+    def google_start(self, sess, a, existing):
+        site = self.app.site
+        cfg = site.google_cfg()
+        editing = existing is not None
+        if not cfg or not cfg.get("client_secret"):
+            return self.flash("/accounts/google", "err", "Set up Google sign-in first.")
+        base = self.loopback_base()
+        if not base:
+            return self.account_page(sess, a["name"] if editing else None, values=a, msg=(
+                "err", "Google only returns to this computer's own address: open the admin page at "
+                       "http://127.0.0.1:PORT/ (or in the desktop) and sign in from there."))
+        verifier = secrets.token_urlsafe(48)
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+        state = secrets.token_urlsafe(24)
+        redirect = base + "/oauth/google/callback"
+        sess["oauth"] = {"state": state, "verifier": verifier, "redirect": redirect, "account": a,
+                         "until": time.time() + 600}
+        q = {"client_id": cfg["client_id"], "redirect_uri": redirect, "response_type": "code",
+             "scope": GOOGLE_SCOPE, "access_type": "offline", "prompt": "consent", "state": state,
+             "code_challenge": challenge, "code_challenge_method": "S256", "login_hint": a["username"]}
+        log.info("account %s: Google sign-in started", a["name"])
+        self.redirect(cfg["auth_uri"] + "?" + urllib.parse.urlencode(q))
+
+    def google_callback(self, sess):
+        q = self.query()
+        o = sess.pop("oauth", None)
+        if not o or o["until"] < time.time() or not secrets.compare_digest(q.get("state", ""), o["state"]):
+            return self.flash("/accounts", "err", "That Google sign-in was not started here, or took too long; start it again.")
+        a = o["account"]
+        if q.get("error"):
+            return self.flash("/accounts", "err", f"Google sign-in for {a['name']} not done: {q['error']}")
+        site = self.app.site
+        try:
+            r = google_token_request(site.google_cfg(), {"grant_type": "authorization_code", "code": q.get("code", ""),
+                                                         "code_verifier": o["verifier"], "redirect_uri": o["redirect"]})
+        except (GoogleAuthError, OSError, ValueError) as e:
+            return self.flash("/accounts", "err", f"Google sign-in for {a['name']} failed: {e}")
+        refresh = r.get("refresh_token")
+        if not refresh:
+            return self.flash("/accounts", "err", "Google gave no lasting sign-in; try again.")
+        who = jwt_claims(r.get("id_token", "")).get("email", "")
+        if who and who.lower() != a["username"].lower():
+            return self.flash("/accounts", "err",
+                              f"Signed in to Google as {who}, but the account's login is {a['username']}: nothing saved.")
+        a = dict(a, auth="google")
+        if not sess.get("default_pw"):
+            a["enabled"] = True
+        try:
+            site.save_account(a, refresh)
+        except OSError as e:
+            return self.flash("/accounts", "err", f"cannot save: {e}")
+        log.info("account %s: signed in with Google", a["name"])
+        self.flash("/accounts", "ok", f"{a['name']}: signed in with Google" +
+                   ("; the fetcher starts within a few seconds." if a["enabled"] else
+                    ". Change the default admin password, then turn fetching on."))
 
     def desktop_profiles(self):
         """[(label, prefs.js path)] for the Thunderbird profiles in the desktop."""
@@ -1143,6 +1346,25 @@ each account is added with its own password here, which the fetcher keeps.</p>
 <button>Read it</button></fieldset></form>"""
         self.page("Import", body, sess, "/accounts", msg, code)
 
+    def google_hint(self, v, name):
+        site = self.app.site
+        signed = name and v.get("auth") == "google" and os.path.exists(site.secret_path(name))
+        state = ("signed in to Google; sign in again to replace it" if signed else
+                 "not signed in yet: use Save and sign in with Google")
+        ready = ("" if site.google_cfg() else
+                 ' First <a href="/accounts/google">set up Google sign-in</a> (once per hub).')
+        return (f'<p class="hint muted">With Google sign-in: no password here, {state}.{ready}</p>')
+
+    @staticmethod
+    def gmail_hint(v):
+        """Gmail takes an app password over IMAP (its web sign-in is the other way)."""
+        google = re.search(r"(^|\.)(gmail|googlemail)\.com$", str(v.get("host", "")).lower())
+        return (f'<p class="hint{"" if google else " muted"}">Gmail: use an app password. Turn on '
+                f'<a href="https://myaccount.google.com/signinoptions/twosv" target=_blank rel=noopener>2-Step '
+                f'Verification</a>, then create one at <a href="https://myaccount.google.com/apppasswords" '
+                f'target=_blank rel=noopener>myaccount.google.com/apppasswords</a> and paste it here '
+                f'(its spaces are dropped).</p>')
+
     def account_page(self, sess, name, values=None, msg=None):
         site = self.app.site
         a, src = (site.account(name) if name else (None, None))
@@ -1182,7 +1404,9 @@ each account is added with its own password here, which the fetcher keeps.</p>
 <label><span>Port</span><input type=number name=port min=1 max=65535 value="{esc(v.get('port', ''))}" placeholder="default"></label>
 <label><span>Check certificate</span>{chk('tls_verify')}</label>
 <label><span>Login</span><input type=text name=username value="{esc(v.get('username', ''))}" required autocomplete=off></label>
+<label><span>Sign-in</span>{sel('auth', [('password', 'password'), ('google', 'Google sign-in (OAuth)')])}</label>
 <label><span>Password</span><input type=password name=password autocomplete=new-password> <span class=muted>{pw_note}</span></label>
+{self.gmail_hint(v)}{self.google_hint(v, name if not new else None)}
 <label><span>Folders</span><input type=text name=folders value="{esc(', '.join(v.get('folders', ['INBOX'])))}"> <span class=muted>comma-separated</span></label>
 <label><span>Deliver to</span>{sel('deliver', [(t, t) for t in targets])}</label>
 <label><span>After fetching</span>{sel('after', [('keep', 'keep on the server, unread'), ('delete', 'delete from the server')])}</label>
@@ -1191,6 +1415,7 @@ each account is added with its own password here, which the fetcher keeps.</p>
 <input type=number name=poll_seconds min=30 value="{esc(v.get('poll_seconds', 300))}" style="width:6em"> s</label>
 <label><span>Fetching on</span>{chk('enabled')}</label>
 <button name=action value=save>Save</button> <button name=action value=test>Test sign-in</button>
+<button name=action value=google>Save and sign in with Google</button>
 </fieldset></form>{del_form}"""
         self.page("Account", body, sess, "/accounts", msg)
 
@@ -1216,7 +1441,10 @@ each account is added with its own password here, which the fetcher keeps.</p>
             raise ValueError("choose a mail user to deliver to")
         if deliver == "route" and not site.fetch_cfg().get("routes"):
             raise ValueError("deliver = route needs [routes] in fetch.toml")
-        a = {"name": name, "enabled": f.get("enabled") == "yes", "host": host, "tls": tls,
+        auth = f.get("auth", "password")
+        if auth not in ("password", "google"):
+            raise ValueError("bad sign-in setting")
+        a = {"name": name, "enabled": f.get("enabled") == "yes", "host": host, "tls": tls, "auth": auth,
              "username": username, "password_file": site.secret_path(name), "folders": folders,
              "deliver": deliver, "after": f.get("after") if f.get("after") in ("keep", "delete") else "keep",
              "initial": f.get("initial") if f.get("initial") in ("new", "all") else "new",
@@ -1250,9 +1478,51 @@ each account is added with its own password here, which the fetcher keeps.</p>
         if src == "fetch.toml":
             return self.flash("/accounts", "err", f"{a['name']} is defined in fetch.toml; edit it there")
         password = f.get("password", "")
+        if re.search(r"(^|\.)(gmail|googlemail)\.com$", a["host"].lower()):
+            password = password.replace(" ", "")   # app passwords are shown in groups of four
         if any(c in password for c in "\r\n"):
             return self.account_page(sess, a["name"] if editing else None, values=a,
                                      msg=("err", "a password cannot hold a line break"))
+        google = a.get("auth") == "google"
+        if google:
+            if password:
+                return self.account_page(sess, a["name"] if editing else None, values=a,
+                                         msg=("err", "with Google sign-in, leave the password empty"))
+            if existing is not None and existing.get("auth", "password") != "google":
+                # switching from a password: the stored one is replaced at sign-in
+                pass
+            token_there = editing and existing.get("auth") == "google" and os.path.exists(site.secret_path(a["name"]))
+            if f.get("action") == "test":
+                if not token_there:
+                    return self.account_page(sess, a["name"] if editing else None, values=a,
+                                             msg=("err", "not signed in to Google yet"))
+                try:
+                    with open(site.secret_path(a["name"]), encoding="utf-8") as fh:
+                        tok = google_access_token(site.google_cfg(), fh.read().strip())
+                    folders = imap_login(a["host"], a.get("port", 993 if a["tls"] == "ssl" else 143),
+                                         a["username"], None, a["tls"], a.get("tls_verify", True), True,
+                                         oauth_token=tok)
+                    msg = ("ok", "Signed in with Google. Folders: " + ", ".join(folders[:40]))
+                except Exception as e:
+                    msg = ("err", f"Sign-in failed: {e}")
+                return self.account_page(sess, a["name"], values=a, msg=msg)
+            if f.get("action") == "google":
+                return self.google_start(sess, a, existing)
+            if not token_there:
+                a["enabled"] = False            # nothing to sign in with yet
+            try:
+                site.save_account(a)
+            except OSError as e:
+                return self.flash("/accounts", "err", f"cannot save: {e}")
+            log.info("account %s %s (Google sign-in)", a["name"], "changed" if editing else "added")
+            return self.flash("/accounts", "ok", f"Saved {a['name']}." + (
+                "" if token_there else " Fetching stays off until you sign in with Google (edit it)."))
+        if f.get("action") == "google":
+            return self.account_page(sess, a["name"] if editing else None, values=a,
+                                     msg=("err", "choose Sign-in: Google sign-in first"))
+        if editing and existing.get("auth") == "google" and not password:
+            return self.account_page(sess, a["name"], values=a,
+                                     msg=("err", "switching to a password: enter it"))
         if f.get("action") == "test":
             pw = password
             if not pw and editing and os.path.exists(site.secret_path(a["name"])):
@@ -1284,7 +1554,7 @@ each account is added with its own password here, which the fetcher keeps.</p>
 
     @staticmethod
     def _form_values(f):
-        v = {k: f[k] for k in ("name", "host", "tls", "username", "deliver", "after", "initial", "port",
+        v = {k: f[k] for k in ("name", "host", "tls", "auth", "username", "deliver", "after", "initial", "port",
                                "poll_seconds") if k in f}
         v["folders"] = [x.strip() for x in f.get("folders", "").split(",") if x.strip()]
         for k in ("enabled", "idle", "tls_verify"):

@@ -144,6 +144,16 @@ directory read-write and a secrets volume that the fetcher mounts read-only.
   passwords; **Add…** fills in the new-account form, and the password is
   entered there. POP3 accounts are listed but not imported (the fetcher
   speaks IMAP); for OAuth accounts (Gmail) use an app password.
+- Gmail: the account form links to Google's app-password page (needs
+  2-Step Verification), or uses **Google sign-in** (OAuth). For the latter,
+  Accounts → Google sign-in explains making your own OAuth client (Google
+  Cloud console, type *Desktop app*, you as a test user) and keeps its ID
+  in `SITE/google.toml` and its secret with the accounts' secrets. **Save
+  and sign in with Google** on the account form goes to Google's consent
+  page (PKCE, loopback redirect, so sign in from the hub's machine or the
+  desktop, where 127.0.0.1:8080 is the admin service); the refresh token is
+  the account's secret, and the fetcher signs in to IMAP with XOAUTH2.
+  While the OAuth app is in testing, Google ends the sign-in after 7 days.
 - Without the default admin, the first admin is set up in the browser. While no admin can sign in, the
   service keeps a one-time key (`SITE/setup/token`, mode 600) and serves
   `/setup?token=KEY`, where the admin's name (one listed in `admin.toml`, or

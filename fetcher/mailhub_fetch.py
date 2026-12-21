@@ -39,6 +39,8 @@ import sys
 import threading
 import time
 import tomllib
+import urllib.error
+import urllib.parse
 import urllib.request
 
 log = logging.getLogger("mailhub-fetch")
@@ -173,6 +175,68 @@ def header_text(headers, name):
         return v
 
 
+# ---------------------------------------------------------------- Google sign-in
+
+GOOGLE_TOKEN_URI = "https://oauth2.googleapis.com/token"
+GOOGLE_SECRET_NAME = ".google-client-secret"
+
+
+class GoogleTokens:
+    """Access tokens for accounts with auth = "google": the account's
+    password_file holds the refresh token; the OAuth client is SITE/google.toml
+    plus the client secret beside the accounts' secrets."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.cache = {}           # account name -> (token, expires)
+
+    @staticmethod
+    def client(acct):
+        site = os.environ.get("MAILHUB_SITE", "/etc/mailhub")
+        with open(os.path.join(site, "google.toml"), "rb") as f:
+            cfg = tomllib.load(f)
+        with open(os.path.join(os.path.dirname(acct["password_file"]), GOOGLE_SECRET_NAME), encoding="utf-8") as f:
+            cfg["client_secret"] = f.read().strip()
+        return cfg
+
+    def token(self, acct):
+        name = acct["name"]
+        with self.lock:
+            tok, until = self.cache.get(name, (None, 0))
+            if tok and until > time.time() + 60:
+                return tok
+            cfg = self.client(acct)
+            with open(acct["password_file"], encoding="utf-8") as f:
+                refresh = f.read().strip()
+            body = urllib.parse.urlencode({"grant_type": "refresh_token", "refresh_token": refresh,
+                                           "client_id": cfg["client_id"],
+                                           "client_secret": cfg["client_secret"]}).encode()
+            req = urllib.request.Request(cfg.get("token_uri", GOOGLE_TOKEN_URI), body,
+                                         {"Content-Type": "application/x-www-form-urlencoded"})
+            try:
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    reply = json.loads(r.read())
+            except urllib.error.HTTPError as e:
+                try:
+                    err = json.loads(e.read()).get("error", e.code)
+                except ValueError:
+                    err = e.code
+                if err == "invalid_grant":
+                    raise RuntimeError("Google sign-in expired or was withdrawn: sign in again "
+                                       "(admin UI: edit the account, Save and sign in with Google)")
+                raise RuntimeError(f"Google token endpoint: {err}")
+            tok = reply["access_token"]
+            self.cache[name] = (tok, time.time() + int(reply.get("expires_in", 3600)))
+            return tok
+
+    def drop(self, acct):
+        with self.lock:
+            self.cache.pop(acct["name"], None)
+
+
+GOOGLE = GoogleTokens()
+
+
 # ---------------------------------------------------------------- worker
 
 class FolderWorker(threading.Thread):
@@ -200,9 +264,17 @@ class FolderWorker(threading.Thread):
             m = imaplib.IMAP4(host, port, timeout=60)
             if mode == "starttls":
                 m.starttls(ssl_context=ctx)
-        with open(a["password_file"], encoding="utf-8") as f:
-            password = f.read().strip()
-        m.login(a["username"], password)
+        if a.get("auth") == "google":
+            tok = GOOGLE.token(a)
+            try:
+                m.authenticate("XOAUTH2", lambda _: f"user={a['username']}\x01auth=Bearer {tok}\x01\x01".encode())
+            except imaplib.IMAP4.error:
+                GOOGLE.drop(a)            # a fresh token next time
+                raise
+        else:
+            with open(a["password_file"], encoding="utf-8") as f:
+                password = f.read().strip()
+            m.login(a["username"], password)
         typ, data = m.select(self.quote(self.folder), readonly=self.keep)
         if typ != "OK":
             raise RuntimeError(f"cannot select {self.folder}: {data}")
@@ -397,8 +469,10 @@ def check(cfg):
                 and not cfg.get("routes", {}).get("rule"):
             problems.append(f"{n}: deliver=route but [routes] is empty")
         pf = a.get("password_file")
-        if pf and not os.path.isfile(pf):
+        if pf and not os.path.isfile(pf) and a.get("enabled", True):
             problems.append(f"{n}: password_file {pf} not found")
+        if a.get("auth", "password") not in ("password", "google"):
+            problems.append(f"{n}: auth must be password or google")
     return problems
 
 
@@ -483,6 +557,7 @@ def config_signature(path, cfg):
     except FileNotFoundError:
         pass
     files += [a.get("password_file", "") for a in (cfg or {}).get("account", [])]
+    files.append(os.path.join(os.path.dirname(path) or ".", "google.toml"))
     sig = []
     for p in files:
         try:

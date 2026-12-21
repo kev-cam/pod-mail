@@ -15,6 +15,14 @@ install -d -m 1777 /tmp/.X11-unix     # Xvfb runs as tb and cannot make it
 # one session only: sockets left by an earlier run are stale (they would
 # make Xpra wait for them to time out)
 rm -rf /home/tb/.xpra/* /run/user/1000/xpra
+# The admin pages at 127.0.0.1:8080 in the session (Google's sign-in returns
+# only to a loopback address).
+(
+  while :; do
+    socat TCP-LISTEN:8080,bind=127.0.0.1,reuseaddr,fork TCP:admin:8080 2>/dev/null || true
+    sleep 5
+  done
+) &
 # While no admin can sign in, the admin service keeps a one-time setup key
 # (mode 600, so tb cannot read the mount): keep a copy tb can read, for the
 # "Mail hub admin" launcher, which opens the setup link in Firefox.
