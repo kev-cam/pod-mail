@@ -1,0 +1,9 @@
+{
+ "label": "LinkedIn",
+ "from": "@([a-z0-9-]+\\.)?linkedin\\.com$",
+ "links": "^https://(www\\.)?linkedin\\.com/(comm/)?(feed/update/|posts/|pulse/|messaging/thread/|events/)",
+ "signed_out": "linkedin\\.com/(login|authwall|uas/login|checkpoint|signup)",
+ "sign_in": "https://www.linkedin.com/login",
+ "max_links": 3,
+ "min_text": 40
+}

@@ -96,7 +96,8 @@ rm -rf /home/tb/.xpra/* /run/user/1000/xpra
 # the admin service), handed to the Mail hub sender add-on in Thunderbird.
 SPOOL=/var/spool/mailhub
 for d in $SPOOL $SPOOL/send $SPOOL/send/active $SPOOL/send/sent $SPOOL/send/failed $SPOOL/status \
-         $SPOOL/drafts $SPOOL/agent $SPOOL/agent/queue $SPOOL/agent/result; do
+         $SPOOL/drafts $SPOOL/agent $SPOOL/agent/queue $SPOOL/agent/result \
+         $SPOOL/expand $SPOOL/expand/queue $SPOOL/expand/result; do
   install -d -m 777 $d; chmod 777 $d
 done
 (
@@ -117,11 +118,23 @@ done
     sleep 10
   done
 ) &
+# mailhub-expand: notification mail expanded from its links, in the
+# session's browser (mailhub-browser), with Claude rewriting a site's script
+# when it stops working.
+(
+  while :; do
+    runuser -u tb -- env HOME=/home/tb MAILHUB_SPOOL=$SPOOL ${MAILHUB_CLAUDE:+MAILHUB_CLAUDE=$MAILHUB_CLAUDE} \
+      ${MAILHUB_EXPAND_SITES:+MAILHUB_EXPAND_SITES=$MAILHUB_EXPAND_SITES} \
+      ${MAILHUB_EXPAND_SIGNED_OUT_RETRY:+MAILHUB_EXPAND_SIGNED_OUT_RETRY=$MAILHUB_EXPAND_SIGNED_OUT_RETRY} mailhub-expand || true
+    echo "mailhub-desktop: mailhub-expand ended; starting it again in 10 s" >&2
+    sleep 10
+  done
+) &
 (
   while :; do
     rm -f /tmp/.X100-lock /tmp/.X11-unix/X100
     runuser -u tb -- env HOME=/home/tb USER=tb XDG_RUNTIME_DIR=/run/user/1000 BROWSER=firefox-esr \
-      xpra start :100 --daemon=no --start-child=mailhub-thunderbird --start="mailhub-admin-ui --if-setup" \
+      xpra start :100 --daemon=no --start-child=mailhub-thunderbird --start-child=mailhub-browser --start="mailhub-admin-ui --if-setup" \
         --exit-with-children=no \
         --html=off ${MAILHUB_XPRA_OPTS:-} || true
     echo "mailhub-desktop: xpra session ended; starting it again in 5 s" >&2

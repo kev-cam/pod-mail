@@ -60,6 +60,9 @@ AGENT_DIR = os.environ.get("MAILHUB_AGENT_DIR", "/etc/mailhub/agent")
 # A filter that adds the tag Agent hands the message to the agent, which may
 # send its reply; Agent-draft keeps the reply for approval (admin UI: Agent).
 AGENT_TAGS = {"agent": "send", "agent-draft": "draft"}
+# A filter that adds the tag Expand has the desktop open the message's link
+# (LinkedIn) and put what the page shows at the top of the message.
+EXPAND_TAG = "expand"
 
 FQ = "filtaquilla@mesquilla.com#"
 INCOMING = 0x1 | 0x20          # Thunderbird filter types: Inbox, PostPlugin (after junk classification)
@@ -524,6 +527,7 @@ class Plan:
         self.move = None
         self.skipped = []          # actions that do not run here
         self.agent = None          # "send" or "draft": the Agent / Agent-draft tag was added
+        self.expand = False        # the Expand tag was added
 
     def __bool__(self):
         return bool(self.hits)
@@ -540,6 +544,8 @@ class Plan:
         out += [f"not run here: {s}" for s in self.skipped]
         if self.agent:
             out.append("to the agent" + (" (draft)" if self.agent == "draft" else ""))
+        if self.expand:
+            out.append("to be expanded")
         return "; ".join(out) or "nothing"
 
 
@@ -573,6 +579,8 @@ def plan(filters, msg):
                 mode = AGENT_TAGS.get(value.lower())
                 if mode and p.agent != "draft":
                     p.agent = mode
+                if value.lower() == EXPAND_TAG:
+                    p.expand = True
             elif kind == "untag" and value:
                 p.remove.add(value); p.add.discard(value)
             elif kind == "junk":
@@ -1077,6 +1085,192 @@ def agent_results():
         os.unlink(os.path.join(rdir, n))
 
 
+# ---------------------------------------------------------------- expanding links
+# A message the filters tag Expand (LinkedIn's "X commented on your post",
+# with little more than a link) is queued in SPOOL/expand/queue/ (ID.json,
+# ID.eml) for the desktop (mailhub-expand), which opens its links in the
+# desktop's browser, signed in to the site, and runs the site's script there.
+# What it found comes back in SPOOL/expand/result/ID.json; the message is
+# then put back with that at the top and the message as sent attached
+# (header X-Mailhub-Expanded: ID; the filters do not run on it again), in the
+# folder it is in by then, with its flags. State: /srv/mail/USER/.mailhub-expand.json.
+
+EXPAND_KEEP = 500
+
+
+def expand_state_path(user):
+    return os.path.join(MAIL_ROOT, user, ".mailhub-expand.json")
+
+
+def load_expand_state(user):
+    st = read_json(expand_state_path(user), {}) or {}
+    st.setdefault("pending", {})
+    st.setdefault("done", [])
+    return st
+
+
+def save_expand_state(user, st):
+    st["done"] = st["done"][-EXPAND_KEEP:]
+    write_json(expand_state_path(user), st, 0o600)
+
+
+def is_expanded_copy(user, msg):
+    tag = msg.header("X-Mailhub-Expanded").strip()
+    return bool(tag) and tag in load_expand_state(user)["done"]
+
+
+def expand_step(user, mailbox, uid, msg):
+    """Queue a message the filters tagged Expand: a line for the log."""
+    if msg.header("X-Mailhub-Expanded").strip():
+        return "expand: expanded already"
+    message_id = msg.header("Message-ID").strip()
+    if not message_id:
+        return "expand: no Message-ID, so it could not be found again"
+    st = load_expand_state(user)
+    job_id = new_job_id(user, uid)
+    os.makedirs(spool("expand", "queue"), exist_ok=True)
+    eml = spool("expand", "queue", f"{job_id}.eml")
+    with open(eml + ".tmp", "wb") as f:
+        f.write(msg.raw)
+    os.chmod(eml + ".tmp", 0o644)
+    os.replace(eml + ".tmp", eml)
+    write_json(spool("expand", "queue", f"{job_id}.json"),
+               {"id": job_id, "user": user, "subject": decode(msg.header("Subject")),
+                "from": decode(msg.header("From")), "created": now_iso(), "created_t": time.time()})
+    st["pending"][job_id] = {"mailbox": mailbox, "message_id": message_id, "when": time.time()}
+    save_expand_state(user, st)
+    return "expand: sent to the desktop"
+
+
+def locate(user, message_id, mailbox_first=None):
+    """(mailbox, uid) of the message as it came (not an expanded copy), wherever it is now."""
+    out = doveadm("fetch", "-u", user, "mailbox uid hdr.x-mailhub-expanded", "mailbox", "*",
+                  "header", "Message-ID", message_id, check=False).stdout.decode(errors="replace")
+    found, cur = [], {}
+    for line in out.splitlines() + ["mailbox: "]:
+        k, _, v = line.partition(": ")
+        if k == "mailbox" and cur:
+            found.append(cur)
+            cur = {}
+        if k in ("mailbox", "uid", "hdr.x-mailhub-expanded"):
+            cur[k] = v.strip()
+    found = [f for f in found if f.get("uid", "").isdigit() and not f.get("hdr.x-mailhub-expanded")]
+    found.sort(key=lambda f: f.get("mailbox") != mailbox_first)
+    return (found[0]["mailbox"], int(found[0]["uid"])) if found else (None, None)
+
+
+def expanded_parts(res):
+    """(plain text, HTML) for the top of the message."""
+    plain, out = [], []
+    for sec in res.get("sections") or []:
+        title, author, body = sec.get("title", ""), sec.get("author", ""), sec.get("text", "")
+        plain.append(f"== {title or res.get('site', '')}" + (f" (by {author})" if author else ""))
+        plain.append(body)
+        out.append(f"<h3 style='margin:0.6em 0 0.2em'>{html.escape(title or res.get('site', ''))}</h3>")
+        if author:
+            out.append(f"<p style='margin:0;color:#555'>by {html.escape(author)}</p>")
+        out.append("<div style='white-space:pre-wrap;margin:0.5em 0'>" + html.escape(body) + "</div>")
+        comments = sec.get("comments") or []
+        if comments:
+            plain.append("-- comments:")
+            out.append("<p style='margin:0.5em 0 0.2em'><b>Comments</b></p><ul>")
+            for c in comments:
+                plain.append(f"* {c.get('author', '')}: {c.get('text', '')}")
+                out.append(f"<li><b>{html.escape(c.get('author', ''))}</b>: "
+                           f"<span style='white-space:pre-wrap'>{html.escape(c.get('text', ''))}</span></li>")
+            out.append("</ul>")
+        url = sec.get("url", "")
+        if url.startswith("https://"):
+            plain.append(f"({url})")
+            out.append(f"<p><a href=\"{html.escape(url, quote=True)}\">Open it on the site</a></p>")
+        plain.append("")
+    note = "Expanded by the mail hub from the link in this message; the message as sent is attached."
+    plain.append(note)
+    page = ("<div style='font-family:sans-serif'>" + "".join(out) +
+            f"<hr><p style='color:#777;font-size:smaller'>{html.escape(note)}</p></div>")
+    return "\n".join(plain) + "\n", page
+
+
+def build_expanded(raw, res, job_id):
+    from email.mime.message import MIMEMessage
+    from email.mime.multipart import MIMEMultipart
+    from email.mime.text import MIMEText
+    orig = email.message_from_bytes(raw, policy=email.policy.compat32)
+    outer = MIMEMultipart("mixed")
+    for k, v in orig.items():
+        if k.lower() not in ("content-type", "content-transfer-encoding", "mime-version", "x-mailhub-expanded"):
+            outer[k] = v
+    outer["X-Mailhub-Expanded"] = job_id
+    plain, page = expanded_parts(res)
+    alt = MIMEMultipart("alternative")
+    alt.attach(MIMEText(plain, "plain", "utf-8"))
+    alt.attach(MIMEText(page, "html", "utf-8"))
+    outer.attach(alt)
+    att = MIMEMessage(orig)
+    att.add_header("Content-Disposition", "attachment", filename="original.eml")
+    outer.attach(att)
+    return outer.as_bytes()
+
+
+def replace_message(user, job_id, pend, res):
+    mailbox, uid = locate(user, pend["message_id"], pend.get("mailbox"))
+    if not uid:
+        return "the message is gone (deleted?)"
+    raw = fetch(user, mailbox, uid)
+    flags = [f for f in flags_of(user, mailbox, uid) if f != "\\Recent"]
+    new = build_expanded(raw, res, job_id)
+    st = load_expand_state(user)
+    st["done"].append(job_id)                 # before it is there: the filters must pass it by
+    save_expand_state(user, st)
+    r = subprocess.run([DOVEADM, "save", "-u", user, "-m", mailbox], input=new, capture_output=True)
+    if r.returncode:
+        raise RuntimeError(f"doveadm save: {r.stderr.decode(errors='replace').strip()}")
+    out = doveadm("search", "-u", user, "mailbox", mailbox, "header", "X-Mailhub-Expanded", job_id,
+                  check=False).stdout.decode(errors="replace")
+    got = [l.split()[1] for l in out.splitlines() if len(l.split()) == 2]
+    if got and flags:
+        doveadm("flags", "add", "-u", user, " ".join(flags), "mailbox", mailbox, "uid", got[-1])
+    if got:
+        doveadm("expunge", "-u", user, "mailbox", mailbox, "uid", str(uid))
+    return f"expanded in {mailbox}"
+
+
+def expand_results():
+    rdir = spool("expand", "result")
+    if not os.path.isdir(rdir):
+        return
+    known = set(users())
+    for n in sorted(os.listdir(rdir)):
+        if not n.endswith(".json"):
+            continue
+        path = os.path.join(rdir, n)
+        res = read_json(path)
+        job_id = n[:-5]
+        user = res.get("user") if isinstance(res, dict) else None
+        if user not in known:
+            os.unlink(path)
+            continue
+        st = load_expand_state(user)
+        pend = st["pending"].pop(job_id, None)
+        if pend:
+            save_expand_state(user, st)
+            try:
+                line = replace_message(user, job_id, pend, res) if res.get("ok") else \
+                    f"not expanded: {res.get('error', '?')}"
+            except RuntimeError as e:
+                line = f"not expanded: {e}"
+            if res.get("ok") and res.get("errors"):
+                line += f" (some links not: {'; '.join(res['errors'])[:200]})"
+            write_status(user, f"expand: {job_id}: {line}")
+            log(f"{user}: expand: {job_id}: {line}")
+        os.unlink(path)
+    for user in known:
+        st = load_expand_state(user) if os.path.exists(expand_state_path(user)) else None
+        if st and any(time.time() - p.get("when", 0) > 3 * 86400 for p in st["pending"].values()):
+            st["pending"] = {k: p for k, p in st["pending"].items() if time.time() - p.get("when", 0) <= 3 * 86400}
+            save_expand_state(user, st)
+
+
 # ------------------------------------------- the filters in the desktop's Thunderbird
 # The desktop's Thunderbird shows each user's filters in its own account,
 # "Hub filters: USER" (a local account that never gets mail, so Thunderbird
@@ -1240,12 +1434,17 @@ def process_user(user, rules):
         for uid in uids(user, "INBOX", st["last"] + 1):
             try:
                 msg = Message(fetch(user, "INBOX", uid), flags_of(user, "INBOX", uid))
+                if is_expanded_copy(user, msg):
+                    st["last"] = uid             # an expanded message put back: filtered already
+                    continue
                 p = plan(filters, msg)
                 if p:
                     where = carry_out(user, "INBOX", uid, p)
                     line = f"uid {uid} {one_line(msg.subject)!r}: {', '.join(p.hits)} -> {p.describe()}"
                     if p.agent:
                         line += "; " + agent_step(user, where, uid if where == "INBOX" else None, msg, p.agent)
+                    if p.expand:
+                        line += "; " + expand_step(user, where, uid, msg)
                     log(f"{user}: {line}")
                     write_status(user, line)
             except RuntimeError as e:
@@ -1288,6 +1487,10 @@ def serve():
             agent_results()
         except Exception as e:
             log(f"agent results: {e!r}")
+        try:
+            expand_results()
+        except Exception as e:
+            log(f"expand results: {e!r}")
         try:
             export_filters(refresh_folders=full)
         except Exception as e:

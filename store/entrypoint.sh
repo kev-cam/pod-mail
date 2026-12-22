@@ -52,7 +52,7 @@ doveconf -n >/dev/null
 # with the desktop (which sends and asks Claude, as user tb) and the admin
 # service, so its folders are open to all three.
 mkdir -p /etc/mailhub/rules /etc/mailhub/agent
-for d in "" send send/active send/sent send/failed drafts agent agent/queue agent/result status; do
+for d in "" send send/active send/sent send/failed drafts agent agent/queue agent/result expand expand/queue expand/result filters status; do
   mkdir -p /var/spool/mailhub/$d && chmod 777 /var/spool/mailhub/$d
 done
 (

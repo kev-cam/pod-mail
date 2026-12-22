@@ -127,6 +127,30 @@ copies it into each profile before Thunderbird starts and lets the profile
 load unsigned add-ons (`user.js`); after a new copy Thunderbird is started
 twice, as it only runs a new add-on from its second start.
 
+**Expanding links** (`desktop/expand.py`, `desktop/expand/`, the store's
+`mailhub-rules`). Notification mail that is little more than a link
+(LinkedIn's "X commented on your post"; LinkedIn is the only site so far) is
+expanded: a filter tags it **Expand**, the store queues it in
+`/var/spool/mailhub/expand/`, and `mailhub-expand` in the desktop opens its
+links (the first few, one per page) in the desktop's browser
+(`mailhub-browser`: Chromium, a window of the Xpra session, with its own
+profile, which the owner signs in to the site once; its DevTools port
+listens inside the desktop only). There it runs the site's script, an
+async JavaScript function returning the post's title, author, text and
+comments. The store puts the message back with that at the top, the
+message as sent attached, its flags kept, in the folder it is in by then;
+the filters do not run on it again. When a script fails or finds too
+little, Claude (Claude Code, as for the agent, with no tools) is shown the
+script, what went wrong and an outline of the page, and writes a new one,
+which is tried on the same page and kept only if it works (at most 6 a day
+a site; kept with every earlier one and why, in `~/.mailhub-expand`, and
+listed on the admin UI's Agent page). The scripts run in the owner's
+signed-in session: Claude is told they may only read the page and open
+"see more" and comments, and a script that uses the network, cookies,
+storage, navigation or eval is refused. A page that wants a sign-in leaves
+the message waiting (the site's sign-in page is opened in the browser, and
+the Agent page says so) until the browser is signed in, for up to two days.
+
 Mail users are not Linux users. Names and password hashes live only in the
 `users` file; every Maildir is owned by one service account (vmail, uid 5000)
 inside the container. A mail login never opens a shell, and changing one
@@ -424,6 +448,20 @@ header, a queued message is sent by Thunderbird from the relayed account's
 identity (or the identity named by `from`) to the right recipient, a
 message for a user with no relayed account fails with the reason, and the
 status counts.
+
+    bash test/run-expand.sh       # expanding links
+
+A store and a desktop sharing the spool, the desktop's Chromium reading a
+made-up site (`test/fakesite.py`) and `test/fakeclaude.py` in place of
+Claude Code. Checks: a message tagged Expand is put back with the post, its
+author and its comment at the top, the message as sent attached, its flags
+kept, not doubled and not filtered again (two links to one page make one
+section); when the page's layout changes, Claude's new script is tried,
+kept with why it was written, and the message expanded, Claude having been
+shown the failure and the page's outline, with no tools; a script that uses
+the network is refused and the message left as it was; a page that wants a
+sign-in leaves the message waiting, says so, opens the sign-in page, and
+the message is expanded once signed in.
 
     bash test/run-agent.sh        # the mail agent
 

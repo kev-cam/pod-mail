@@ -10,7 +10,7 @@
 # is not signed by addons.thunderbird.net, so the profile's user.js lets
 # Thunderbird load add-ons that are not signed and that were installed
 # without asking; it also turns on the FiltaQuilla conditions and actions
-# the hub runs, and gives the agent's tags (Agent, Agent draft) names.
+# the hub runs, and gives the hub's tags (Agent, Agent draft, Expand) names.
 # Thunderbird takes in an add-on put there at the next start, but does not
 # run it until the start after that, so after a new or changed copy it is
 # started, given until it has taken the add-on in (its extensions.json
@@ -50,6 +50,8 @@ user_pref("mailnews.tags.agent.tag", "Agent");
 user_pref("mailnews.tags.agent.color", "#7B3FB5");
 user_pref("mailnews.tags.agent-draft.tag", "Agent draft");
 user_pref("mailnews.tags.agent-draft.color", "#B58A3F");
+user_pref("mailnews.tags.expand.tag", "Expand");
+user_pref("mailnews.tags.expand.color", "#3F8AB5");
 // mailhub-send end
 EOF
   done

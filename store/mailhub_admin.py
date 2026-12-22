@@ -901,6 +901,55 @@ def relayed_addresses(site, user):
     return out
 
 
+def expand_card():
+    """The Agent page's part on expanding notification mail (the desktop's mailhub-expand)."""
+    st = spool_json("status", "expand.json")
+    out = ("<p class=muted>Notification mail that is little more than a link (LinkedIn for now) is opened in the "
+           "desktop's browser, which you sign in to the site once, and what the page shows is put at the top of the "
+           "message (the message as sent is attached). Hand it mail with a filter that tags it <b>Expand</b> (e.g. "
+           "From contains linkedin.com). Each site has a script that reads its page; when it stops working, Claude "
+           "writes a new one, which is tried on the same page and kept only if it works. The scripts run in your "
+           "signed-in session: they may only read the page and open \u201csee more\u201d, and one that uses the "
+           "network, cookies, storage or navigation is refused.</p>")
+    if not st:
+        return out + "<p class=err>The desktop has not reported on expanding links.</p>"
+    if st.get("browser") is False:
+        out += "<p class=err>The desktop's browser is not running.</p>"
+    for site, so in (st.get("signed_out") or {}).items():
+        out += (f"<p class=err>The desktop's browser is not signed in to {esc(site)} (since {esc(so.get('since'))}):"
+                f" attach to the desktop with Xpra and sign in, in the Chromium window (its sign-in page is opened "
+                f"there). Messages wait until then.</p>")
+    out += (f"<p class=muted>Expanded {st.get('done', 0)}, not expanded {st.get('failed', 0)}, scripts rewritten "
+            f"{st.get('rewrites', 0)} since the desktop started; {st.get('queued', 0)} waiting.</p>")
+    last = st.get("last") or {}
+    if last:
+        out += (f"<p class=muted>Last: {esc(last.get('when'))} {esc(last.get('subject'))}: "
+                + ("expanded" if last.get("ok") else f"<span class=err>{esc(last.get('error'))}</span>") + "</p>")
+    hist = []
+    try:
+        with open(os.path.join(DESKTOP_HOME, ".mailhub-expand", "history.jsonl"), encoding="utf-8") as f:
+            for line in f:
+                try:
+                    hist.append(json.loads(line))
+                except ValueError:
+                    pass
+    except OSError:
+        pass
+    if hist:
+        rows = "".join(f"<tr><td>{esc(h.get('when'))}</td><td>{esc(h.get('site'))}</td><td>{esc(h.get('notes'))}</td></tr>"
+                       for h in reversed(hist[-10:]))
+        out += f"<h3>Scripts Claude wrote</h3><table><tr><th>When</th><th>Site</th><th>Why</th></tr>{rows}</table>"
+        for site in sorted({h.get("site") for h in hist if isinstance(h.get("site"), str)}):
+            if not re.fullmatch(r"[a-z0-9_-]+", site):
+                continue
+            try:
+                with open(os.path.join(DESKTOP_HOME, ".mailhub-expand", "scripts", f"{site}.js"), encoding="utf-8") as f:
+                    out += f"<details><summary>{esc(site)}: the script in use</summary><pre>{esc(f.read())}</pre></details>"
+            except OSError:
+                pass
+    return out
+
+
 def ago(iso):
     try:
         t = time.mktime(time.strptime(iso, "%Y-%m-%dT%H:%M:%SZ")) - time.timezone
@@ -1947,6 +1996,7 @@ mail tagged Agent</label></p>
 <p>At most <input name=hourly_limit size=3 value="{esc(cfg.get('hourly_limit', 20))}"> messages an hour to the agent.
 Model: <select name=model>{mopts}</select> <button>Save</button></p></form>
 <h3>The agent's rules</h3>{rtable}{log_html}'''
+        expanding = expand_card()
         body = f"""<h1>Agent</h1>
 <p>The mail agent answers mail for you, with Claude (Claude Code in the Thunderbird desktop, signed in with your
 own Claude subscription). Hand it mail with a filter in Thunderbird (Rules): as the last filter, <i>Match all
@@ -1961,6 +2011,7 @@ to do; the hub only replies to the sender, files or tags the message, or adds a 
 desktop's Thunderbird, from the account the message came in on, and are filed in its Sent folder.</p>
 <h2>Claude</h2>{claude}
 <h2>Sending</h2>{sending}
+<h2>Expanding links</h2>{expanding}
 <h2>Waiting for approval</h2>{dhtml or '<p class=muted>Nothing waiting.</p>'}
 {sections or '<p class=muted>No users yet.</p>'}"""
         self.page("Agent", body, sess, "/agent", msg)

@@ -43,6 +43,7 @@ RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       xpra-server xpra-x11 xpra-codecs xpra-client thunderbird firefox-esr xdg-utils openssh-server xvfb \
       fonts-dejavu-core fonts-liberation2 xauth procps dbus-x11 python3-xdg socat xterm \
+      chromium python3-websocket \
  && apt-get purge -y wget && apt-get autoremove -y \
  && rm -rf /var/lib/apt/lists/* \
  && useradd -u 1000 -m -d /home/tb -s /bin/bash tb \
@@ -59,6 +60,9 @@ COPY relay-apply.py /usr/local/bin/mailhub-relay-apply
 COPY tbwatch.py /usr/local/bin/mailhub-tbwatch
 COPY tbsend.py /usr/local/bin/mailhub-tbsend
 COPY tbfilters.py /usr/local/bin/mailhub-tbfilters
+COPY expand.py /usr/local/bin/mailhub-expand
+COPY browser.sh /usr/local/bin/mailhub-browser
+COPY expand/ /usr/local/lib/mailhub/expand/
 COPY agent.py /usr/local/bin/mailhub-agent
 COPY claude-login.sh /usr/local/bin/mailhub-claude-login
 COPY --from=claude /claude /usr/local/bin/claude
@@ -68,9 +72,9 @@ COPY --from=claude /filtaquilla.xpi /usr/local/lib/mailhub/addons/filtaquilla@me
 COPY mailhub-admin.desktop /usr/share/applications/mailhub-admin.desktop
 COPY mailhub-claude.desktop /usr/share/applications/mailhub-claude.desktop
 RUN chmod 755 /usr/local/sbin/mailhub-authorized-keys /usr/local/bin/mailhub-desktop /usr/local/bin/mailhub-thunderbird /usr/local/bin/mailhub-admin-ui \
-      /usr/local/bin/mailhub-relay-apply /usr/local/bin/mailhub-tbwatch /usr/local/bin/mailhub-tbsend /usr/local/bin/mailhub-tbfilters \
+      /usr/local/bin/mailhub-relay-apply /usr/local/bin/mailhub-tbwatch /usr/local/bin/mailhub-tbsend /usr/local/bin/mailhub-tbfilters /usr/local/bin/mailhub-expand /usr/local/bin/mailhub-browser \
       /usr/local/bin/mailhub-agent /usr/local/bin/mailhub-claude-login /usr/local/bin/claude \
- && chmod 644 /usr/local/lib/mailhub/libmailhub-tbwatch.so /usr/local/lib/mailhub/addons/*.xpi \
+ && chmod 644 /usr/local/lib/mailhub/libmailhub-tbwatch.so /usr/local/lib/mailhub/addons/*.xpi /usr/local/lib/mailhub/expand/* \
  && chmod 644 /etc/ssh/sshd_config /etc/xpra/conf.d/99-mailhub.conf /etc/xdg/mimeapps.list \
       /usr/share/applications/mailhub-admin.desktop /usr/share/applications/mailhub-claude.desktop
 EXPOSE 22

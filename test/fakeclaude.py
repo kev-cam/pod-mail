@@ -1,5 +1,6 @@
 #!/usr/bin/python3
-# Test stand-in for Claude Code (claude), for test/run-agent.sh. FAKE (default
+# Test stand-in for Claude Code (claude), for test/run-agent.sh and test/run-expand.sh
+# (asked for a page script, it gives the next line of FAKE/scripts.jsonl). FAKE (default
 # /fake) holds signed-in (present: signed in), and gets last-args and
 # last-prompt. The answer depends on the message's subject:
 #   Invoice ...   no reply, and a rule: subject contains "Invoice" -> no reply
@@ -26,6 +27,16 @@ with open(os.path.join(FAKE, "last-args"), "w") as f:
     json.dump(a, f)
 with open(os.path.join(FAKE, "last-prompt"), "w") as f:
     f.write(prompt)
+if "JavaScript page scripts" in " ".join(a):
+    # mailhub-expand asking for a new script: the next of FAKE/scripts.jsonl
+    path = os.path.join(FAKE, "scripts.jsonl")
+    lines = open(path).read().splitlines() if os.path.exists(path) else []
+    if not lines:
+        print(json.dumps({"type": "result", "is_error": True, "result": "no script to give (test)"}))
+        sys.exit(1)
+    open(path, "w").write("".join(l + "\n" for l in lines[1:]))
+    print(json.dumps({"type": "result", "is_error": False, "result": "", "structured_output": json.loads(lines[0])}))
+    sys.exit(0)
 subject = next((l[9:] for l in prompt.splitlines() if l.startswith("Subject: ")), "")
 if subject.startswith("Fail"):
     print(json.dumps({"type": "result", "is_error": True, "result": "Rate limited (test)"}))
