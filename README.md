@@ -146,17 +146,30 @@ directory read-write and a secrets volume that the fetcher mounts read-only.
   speaks IMAP); OAuth accounts (Gmail) come in with OAuth2.
 - **Accounts → Thunderbird relay** gets mail in without any setup at the
   provider: the desktop's Thunderbird, already signed in to its accounts
-  (Gmail's OAuth2 included, with Mozilla's own client), copies every new
-  Inbox message into the hub user chosen per account. The admin UI writes
-  `SITE/relay/relay.toml`; the desktop (mounted read-only at
-  `/etc/mailhub-relay`) sees it change, stops Thunderbird, and
-  `mailhub-relay-apply` adds a *Mail hub* IMAP account for the user
-  (server `store`, port 143) and a `mailhub relay` message filter (Copy to
-  folder) on each relayed account, turns off offline copies on both, and
-  Thunderbird starts again; the result (`~tb/.mailhub-relay-status`) shows
-  on the page. Thunderbird asks for the hub user's password the first
-  time it copies; settings only, its saved passwords are never touched.
-  Mail already in the Inbox is not copied (Copy To in Thunderbird does it).
+  (Gmail's OAuth2 included, with Mozilla's own client), keeps each relayed
+  account's mail one file per message, and every message it stores is
+  delivered to the hub user chosen for the account, into the folder of the
+  same name. The admin UI writes `SITE/relay/relay.toml`; the desktop
+  (mounted read-only at `/etc/mailhub-relay`) sees it change, stops
+  Thunderbird, and `mailhub-relay-apply` switches the account to the
+  Maildir message store with offline copies of the last 90 days of every
+  folder (the mbox copies it kept before are removed and downloaded again;
+  message filters are kept), lists its folder directory in
+  `~tb/.mailhub-watch.json`, and Thunderbird starts again; the result
+  (`~tb/.mailhub-relay-status`) shows on the page. Thunderbird runs with
+  `libmailhub-tbwatch.so` preloaded (`desktop/tbwatch.c`): it defines
+  `rename()`/`renameat()`, so it also covers the libraries Thunderbird
+  loads later, and notes each message renamed from a folder's `tmp/` into
+  `cur/` in `~tb/.mailhub-tbwatch.log`. `mailhub-tbwatch` reads that log
+  (and scans the folders at start and every 5 minutes) and delivers each
+  message once per folder by Message-ID, over LMTP to `user+Folder`
+  (Dovecot's `lmtp_save_to_detail_mailbox`, folders made as needed):
+  Gmail's INBOX to INBOX, Sent Mail to Sent, labels to folders of the same
+  name; All Mail, Important, Starred, Spam, Trash and Drafts are left out.
+  Messages dated more than a day before delivery (the history) carry
+  `X-Mailhub-Backfill: yes`, for an auto-responder to skip. Settings only:
+  Thunderbird's saved passwords are never touched. POP3 accounts are not
+  relayed.
 - Authentication is as in Thunderbird: **Normal password** or **OAuth2**
   (Google; new Gmail accounts default to it). With OAuth2, **Save** opens
   Google's sign-in page and coming back tests the IMAP sign-in at once;

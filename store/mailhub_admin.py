@@ -1387,9 +1387,21 @@ from a browser on the hub's machine (http://127.0.0.1:{esc(port)}/) or in the de
                 lines = f.read().splitlines()
         except OSError:
             return None
-        st = dict(ln.split("=", 1) for ln in lines[:3] if "=" in ln)
-        st["report"] = lines[3:]
+        n = 0
+        while n < len(lines) and re.match(r"^[a-z]+=", lines[n]):
+            n += 1
+        st = dict(ln.split("=", 1) for ln in lines[:n])
+        st["report"] = lines[n:]
         return st
+
+    @staticmethod
+    def tbwatch_status():
+        """What mailhub-tbwatch (the desktop's delivery of Thunderbird's messages) last reported."""
+        try:
+            with open(os.path.join(DESKTOP_HOME, ".mailhub-tbwatch-status"), encoding="utf-8") as f:
+                return dict(ln.split("=", 1) for ln in f.read().splitlines() if "=" in ln)
+        except OSError:
+            return None
 
     def relay_page(self, sess, msg=None):
         site = self.app.site
@@ -1416,19 +1428,26 @@ from a browser on the hub's machine (http://127.0.0.1:{esc(port)}/) or in the de
                       ("<pre>" + esc("\n".join(st["report"])) + "</pre>" if st["report"] else ""))
         else:
             status = "<p class=muted>Waiting for the desktop to apply it (a few seconds; Thunderbird restarts).</p>"
+        tw = self.tbwatch_status()
+        if tw and want is not None:
+            status += (f"<p>Delivered to the hub so far: {esc(tw.get('delivered', '0'))} messages"
+                       + (f"; the last at {esc(tw['last'])}" if tw.get("last") else "") + ".</p>"
+                       + (f"<p class=err>Last delivery failed: {esc(tw['error'])}</p>" if tw.get("error") else ""))
         table = (f"<table><tr><th>Thunderbird account</th><th>Login</th><th>New mail to</th></tr>{rows}</table>"
                  if rows else "<p class=muted>No mail accounts in the desktop's Thunderbird yet.</p>")
         body = f"""<h1>Thunderbird relay</h1>
-<p>The desktop's Thunderbird is already signed in to these accounts. Choose a hub user for one and every new
-message arriving in its Inbox is copied into that user's Inbox here, by a Thunderbird message filter.
-Nothing is set up at the provider, and Thunderbird keeps no copies (the provider and the hub hold the mail).</p>
+<p>The desktop's Thunderbird is already signed in to these accounts. Choose a hub user for one and
+Thunderbird keeps that account's mail on the desktop one file per message (the last 90 days of every
+folder); each message it stores is delivered to the hub user, into the folder of the same name (Gmail's
+Sent Mail to Sent; All Mail, Important, Starred, Spam, Trash and Drafts are left out). Nothing is set up at
+the provider.</p>
 <form method=post action="/relay/save"><fieldset><input type=hidden name=csrf value="{esc(sess['csrf'])}">
 <input type=hidden name=n value={len(servers)}>{table}
 <p><button>Save</button></p></fieldset></form>{status}
-<p class=muted>After saving, Thunderbird restarts in the desktop with a <i>Mail hub</i> account added. The
-first time it copies a message there it asks for that hub user's mail password: type it and tick
-<i>Use Password Manager</i>. Mail already in the Inbox is not copied; to copy it, select it in Thunderbird
-and use Copy To → Mail hub → Inbox.</p>"""
+<p class=muted>After saving, Thunderbird restarts in the desktop and downloads the account's last 90 days
+again (the copies it kept before are removed). That history is delivered once, marked
+<code>X-Mailhub-Backfill: yes</code> when it is more than a day old; new mail follows within seconds of
+Thunderbird receiving it. Thunderbird must be running in the desktop for mail to arrive this way.</p>"""
         self.page("Thunderbird relay", body, sess, "/accounts", msg)
 
     def relay_save(self, f, sess):

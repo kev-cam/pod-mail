@@ -4,6 +4,15 @@
 # in the admin UI, mounted read-only) at every login. The Thunderbird profile
 # is kept in /home/tb. Firefox ESR is the browser for links and web sign-ins
 # (Gmail's OAuth, app passwords): it opens as another window of the session.
+# The preload library that tells mailhub-tbwatch about each message Thunderbird
+# stores (tbwatch.c), built apart so the image carries no compiler.
+FROM docker.io/library/debian:trixie-slim AS build
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gcc libc6-dev \
+ && rm -rf /var/lib/apt/lists/*
+COPY tbwatch.c /src/tbwatch.c
+RUN gcc -O2 -Wall -Wextra -Werror -fPIC -shared -o /src/libmailhub-tbwatch.so /src/tbwatch.c -ldl
+
 FROM docker.io/library/debian:trixie-slim
 # Debian 13 has no xpra package: it comes from xpra.org's own repository.
 RUN apt-get update \
@@ -28,9 +37,12 @@ COPY thunderbird.sh /usr/local/bin/mailhub-thunderbird
 COPY mimeapps.list /etc/xdg/mimeapps.list
 COPY admin-ui.sh /usr/local/bin/mailhub-admin-ui
 COPY relay-apply.py /usr/local/bin/mailhub-relay-apply
+COPY tbwatch.py /usr/local/bin/mailhub-tbwatch
+COPY --from=build /src/libmailhub-tbwatch.so /usr/local/lib/mailhub/libmailhub-tbwatch.so
 COPY mailhub-admin.desktop /usr/share/applications/mailhub-admin.desktop
 RUN chmod 755 /usr/local/sbin/mailhub-authorized-keys /usr/local/bin/mailhub-desktop /usr/local/bin/mailhub-thunderbird /usr/local/bin/mailhub-admin-ui \
-      /usr/local/bin/mailhub-relay-apply \
+      /usr/local/bin/mailhub-relay-apply /usr/local/bin/mailhub-tbwatch \
+ && chmod 644 /usr/local/lib/mailhub/libmailhub-tbwatch.so \
  && chmod 644 /etc/ssh/sshd_config /etc/xpra/conf.d/99-mailhub.conf /etc/xdg/mimeapps.list \
       /usr/share/applications/mailhub-admin.desktop
 EXPOSE 22

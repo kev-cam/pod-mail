@@ -339,10 +339,17 @@ ok("<option value='sim' selected>" in d and "Waiting for the desktop" in d, "the
 import hashlib
 want = hashlib.sha256(open(rp, "rb").read()).hexdigest()[:16]
 with open(os.path.join(T, "dhome", ".mailhub-relay-status"), "w") as fh:
-    fh.write(f"applied={want}\nwhen=2026-12-21T12:00:00Z\nok=1\nabc.default: me.test@gmail.com -> sim (server6)\n")
+    fh.write(f"applied={want}\nwhen=2026-12-21T12:00:00Z\nok=1\nversion=2 (Maildir cache)\n"
+             "abc.default: me.test@gmail.com -> sim\n")
 os.chmod(os.path.join(T, "dhome", ".mailhub-relay-status"), 0o644)
+with open(os.path.join(T, "dhome", ".mailhub-tbwatch-status"), "w") as fh:
+    fh.write("when=x\nwatching=1\ndelivered=42\nlast=2026-12-21T12:05:00Z sim/INBOX\nerror=Sent: refused\n")
+os.chmod(os.path.join(T, "dhome", ".mailhub-tbwatch-status"), 0o644)
 s, _, d = w.req("GET", "/relay")
-ok("Applied in the desktop at 2026-12-21T12:00:00Z" in d and "-&gt; sim (server6)" in d, "the desktop's result is shown")
+ok("Applied in the desktop at 2026-12-21T12:00:00Z" in d and "-&gt; sim" in d and "version=" not in d,
+   "the desktop's result is shown")
+ok("so far: 42 messages; the last at 2026-12-21T12:05:00Z sim/INBOX" in d and "Last delivery failed: Sent: refused" in d,
+   "the delivery count and the last error are shown")
 s, _, d = w.post("/relay/save", {"n": "4", "s1": "abc.default/server9", "d1": "sim"})
 ok("not known" in d and 'server = "server2"' in open(rp).read(), "an unknown account is refused")
 s, _, d = w.post("/relay/save", {"n": "4", "s1": "abc.default/server2", "d1": "nobody"})

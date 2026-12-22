@@ -1,36 +1,43 @@
 #!/usr/bin/python3
-# mailhub desktop: make the desktop's Thunderbird relay new mail into the hub.
-#   mailhub-relay-apply RELAY_TOML [THUNDERBIRD_DIR]
+# mailhub desktop: make the desktop's Thunderbird pass its mail to the hub.
+#   mailhub-relay-apply RELAY_TOML [THUNDERBIRD_DIR [WATCH_JSON]]
+#   mailhub-relay-apply --version
 #
 # Thunderbird must not be running (it rewrites prefs.js when it exits).
 # RELAY_TOML (written by the admin UI) lists, per Thunderbird profile and
-# incoming server, the hub mail user its new mail goes to:
+# incoming server, the hub mail user its mail goes to:
 #
 #   [[relay]]
 #   profile = "abcd1234.default"
 #   server = "server3"
 #   deliver = "simguru"
 #
-# For each profile this
-#   - adds an IMAP account for each hub user named (server "store", port 143,
-#     normal password: Thunderbird asks for it once and keeps it itself),
-#   - gives each relayed server a "mailhub relay" message filter that copies
-#     every new message to that user's INBOX on the hub, and removes it from
-#     servers no longer relayed,
-#   - turns off offline copies ("Keep messages for this account on this
-#     computer") on the relayed servers and the hub accounts: the provider and
-#     the hub hold the mail, Thunderbird only passes it on.
-# Settings only: Thunderbird's saved passwords are never read or written.
-# Running it again with the same file changes nothing.
+# For each relayed (IMAP) server this
+#   - makes Thunderbird keep its messages on this computer one file each
+#     (the Maildir message store), for the last 90 days of every folder; the
+#     copies it kept before (one mbox file per folder) are removed, and it
+#     downloads them again,
+#   - lists the server's folder directory in WATCH_JSON (default
+#     .mailhub-watch.json beside THUNDERBIRD_DIR), for mailhub-tbwatch, which
+#     delivers each message file to the hub user.
+# It also takes away what an earlier version set up: the "mailhub relay"
+# copy filter and the "Mail hub (user)" accounts. Other filters and accounts
+# are kept. Settings only: Thunderbird's saved passwords are never read or
+# written. Running it again with the same file changes nothing.
 import glob
 import json
 import os
 import re
+import shutil
 import sys
 import tomllib
 
+VERSION = "2 (Maildir cache)"
 HUB_HOST = os.environ.get("MAILHUB_STORE_HOST", "store")
 FILTER_NAME = "mailhub relay"
+MAILDIR = "@mozilla.org/msgstore/maildirstore;1"
+MAX_AGE_DAYS = 90
+KEEP_FILES = ("msgFilterRules.dat",)
 PREF_RE = re.compile(r'^user_pref\("([^"]+)",\s*(.*)\);\s*$')
 
 
@@ -67,12 +74,18 @@ class Prefs:
         self.values[k] = v
         self.changed = True
 
+    def delete(self, k):
+        if k in self.index:
+            self.lines[self.index.pop(k)] = None
+            del self.values[k]
+            self.changed = True
+
     def save(self):
         if not self.changed:
             return False
         tmp = self.path + ".mailhub-tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            f.write("\n".join(self.lines) + "\n")
+            f.write("\n".join(l for l in self.lines if l is not None) + "\n")
         os.replace(tmp, self.path)
         return True
 
@@ -83,14 +96,6 @@ class Prefs:
             if m:
                 keys.add(m.group(1))
         return sorted(keys, key=lambda x: (len(x), x))
-
-    def free(self, kind):
-        used = {int(m.group(1)) for k in self.values
-                for m in [re.match(rf"^mail\.{kind}\.{kind}(\d+)\.", k)] if m}
-        n = 1
-        while n in used:
-            n += 1
-        return f"{kind}{n}"
 
 
 def server_dir(prefs, key, profile):
@@ -103,26 +108,30 @@ def server_dir(prefs, key, profile):
     return os.path.join(profile, "ImapMail", str(prefs.get(f"mail.server.{key}.hostname", key)))
 
 
-def hub_server(prefs, user):
-    """The key of the hub account for user, added if missing."""
+def inside(path, root):
+    path, root = os.path.realpath(path), os.path.realpath(root)
+    return path != root and path.startswith(root + os.sep)
+
+
+def remove_hub_accounts(prefs, profile):
+    """Take away the "Mail hub (user)" accounts an earlier version added."""
+    gone = []
     for key in prefs.servers():
-        if (prefs.get(f"mail.server.{key}.hostname") == HUB_HOST
-                and prefs.get(f"mail.server.{key}.userName") == user
-                and prefs.get(f"mail.server.{key}.type") == "imap"):
-            break
-    else:
-        key = prefs.free("server")
-        account = prefs.free("account")
-        for k, v in (("type", "imap"), ("hostname", HUB_HOST), ("realhostname", HUB_HOST), ("port", 143),
-                     ("socketType", 0), ("authMethod", 3), ("userName", user), ("realuserName", user),
-                     ("name", f"Mail hub ({user})"), ("directory-rel", f"[ProfD]ImapMail/{HUB_HOST}-{user}"),
-                     ("login_at_startup", True), ("check_new_mail", False), ("mailhub_relay", True)):
-            prefs.set(f"mail.server.{key}.{k}", v)
-        prefs.set(f"mail.account.{account}.server", key)
+        if prefs.get(f"mail.server.{key}.mailhub_relay") is not True:
+            continue
+        d = server_dir(prefs, key, profile)
+        for k in [k for k in prefs.values if k.startswith(f"mail.server.{key}.")]:
+            prefs.delete(k)
         accounts = [a for a in str(prefs.get("mail.accountmanager.accounts", "")).split(",") if a]
-        prefs.set("mail.accountmanager.accounts", ",".join(accounts + [account]))
-    prefs.set(f"mail.server.{key}.offline_download", False)
-    return key
+        mine = [a for a in accounts if prefs.get(f"mail.account.{a}.server") == key]
+        for a in mine:
+            for k in [k for k in prefs.values if k.startswith(f"mail.account.{a}.")]:
+                prefs.delete(k)
+        prefs.set("mail.accountmanager.accounts", ",".join(a for a in accounts if a not in mine))
+        if inside(d, profile) and os.path.isdir(d):
+            shutil.rmtree(d)
+        gone.append(key)
+    return gone
 
 
 def without_relay_filter(text):
@@ -136,23 +145,16 @@ def without_relay_filter(text):
     return out
 
 
-def set_filter(path, target):
-    """Give the server's filter file our block copying to target (a folder URI), or none."""
+def drop_filter(path):
+    """Take our copy filter out of a server's filter file."""
     try:
         with open(path, encoding="utf-8") as f:
             old = f.read()
     except FileNotFoundError:
-        old = ""
-    lines = without_relay_filter(old)
-    if not any(l.startswith("version=") for l in lines):
-        lines = ['version="9"', 'logging="no"'] + lines
-    if target:
-        lines += [f'name="{FILTER_NAME}"', 'enabled="yes"', 'type="17"', 'action="Copy to folder"',
-                  f'actionValue="{target}"', 'condition="ALL"']
-    new = "\n".join(lines) + "\n"
-    if new == old or (not target and not old):
         return False
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    new = "\n".join(without_relay_filter(old)) + "\n"
+    if new == old:
+        return False
     tmp = path + ".mailhub-tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(new)
@@ -160,39 +162,89 @@ def set_filter(path, target):
     return True
 
 
+def use_maildir(prefs, key, d, profile):
+    """Keep this server's messages one file each; the mbox copies go."""
+    if prefs.get(f"mail.server.{key}.storeContractID") == MAILDIR:
+        return False
+    if os.path.isdir(d) and inside(d, profile):
+        for name in os.listdir(d):
+            if name in KEEP_FILES:
+                continue
+            p = os.path.join(d, name)
+            if os.path.isdir(p) and not os.path.islink(p):
+                shutil.rmtree(p)
+            else:
+                os.unlink(p)
+    # the folder cache remembers the old files: Thunderbird builds it again
+    for name in ("folderCache.json", "panacea.dat"):
+        try:
+            os.unlink(os.path.join(profile, name))
+        except FileNotFoundError:
+            pass
+    prefs.set(f"mail.server.{key}.storeContractID", MAILDIR)
+    return True
+
+
 def apply(relays, tbdir):
-    report = []
+    report, watch = [], []
     for pj in sorted(glob.glob(os.path.join(tbdir, "*", "prefs.js"))):
         profile = os.path.dirname(pj)
         pname = os.path.basename(profile)
         prefs = Prefs(pj)
-        mine = {r["server"]: r["deliver"] for r in relays if r.get("profile") == pname}
-        changed = []
+        mine = {r["server"]: r for r in relays if r.get("profile") == pname}
+        changed = False
+        for key in remove_hub_accounts(prefs, profile):
+            report.append(f"{pname}: removed the old hub account {key}")
         for key in prefs.servers():
-            if prefs.get(f"mail.server.{key}.type") not in ("imap", "pop3"):
+            kind = prefs.get(f"mail.server.{key}.type")
+            if kind not in ("imap", "pop3") or prefs.get(f"mail.server.{key}.hostname") == HUB_HOST:
                 continue
-            if prefs.get(f"mail.server.{key}.hostname") == HUB_HOST:
+            d = server_dir(prefs, key, profile)
+            changed |= drop_filter(os.path.join(d, "msgFilterRules.dat"))
+            r = mine.get(key)
+            if not r:
                 continue
-            user = mine.get(key)
-            target = None
-            if user:
-                hub = hub_server(prefs, user)
-                target = f"imap://{user}@{HUB_HOST}/INBOX"
-                prefs.set(f"mail.server.{key}.offline_download", False)
-                report.append(f"{pname}: {prefs.get(f'mail.server.{key}.name', key)} -> {user} ({hub})")
-            if set_filter(os.path.join(server_dir(prefs, key, profile), "msgFilterRules.dat"), target):
-                changed.append(key)
-        missing = set(mine) - set(prefs.servers())
-        for key in sorted(missing):
+            name = prefs.get(f"mail.server.{key}.name", key)
+            if kind != "imap":
+                report.append(f"{pname}: {name} is POP3; only IMAP accounts are relayed")
+                continue
+            if use_maildir(prefs, key, d, profile):
+                report.append(f"{pname}: {name}: one file per message; Thunderbird downloads the last "
+                              f"{MAX_AGE_DAYS} days again")
+            prefs.set(f"mail.server.{key}.offline_download", True)
+            prefs.set(f"mail.server.{key}.autosync_offline_stores", True)
+            prefs.set(f"mail.server.{key}.autosync_max_age_days", MAX_AGE_DAYS)
+            watch.append({"profile": pname, "server": key, "label": r.get("label") or name,
+                          "dir": os.path.realpath(d), "deliver": r["deliver"]})
+            report.append(f"{pname}: {name} -> {r['deliver']}")
+        for key in sorted(set(mine) - set(prefs.servers())):
             report.append(f"{pname}: no server {key} in this profile")
         if prefs.save() or changed:
             report.append(f"{pname}: updated")
-    return report
+    return report, watch
+
+
+def write_json(path, value):
+    new = json.dumps(value, indent=1, sort_keys=True) + "\n"
+    try:
+        with open(path, encoding="utf-8") as f:
+            if f.read() == new:
+                return
+    except FileNotFoundError:
+        pass
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(new)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
 
 
 def main():
+    if sys.argv[1:2] == ["--version"]:
+        print(VERSION)
+        return
     if len(sys.argv) < 2:
-        sys.exit("usage: mailhub-relay-apply RELAY_TOML [THUNDERBIRD_DIR]")
+        sys.exit("usage: mailhub-relay-apply RELAY_TOML [THUNDERBIRD_DIR [WATCH_JSON]]")
     try:
         with open(sys.argv[1], "rb") as f:
             relays = tomllib.load(f).get("relay", [])
@@ -203,7 +255,11 @@ def main():
                 and re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", str(r.get("deliver", "")))):
             sys.exit(f"mailhub-relay-apply: bad entry {r!r}")
     tbdir = sys.argv[2] if len(sys.argv) > 2 else os.path.expanduser("~/.thunderbird")
-    for line in apply(relays, tbdir):
+    out = sys.argv[3] if len(sys.argv) > 3 else os.path.join(os.path.dirname(os.path.abspath(tbdir)),
+                                                              ".mailhub-watch.json")
+    report, watch = apply(relays, tbdir)
+    write_json(out, {"watch": watch})
+    for line in report:
         print(line)
 
 

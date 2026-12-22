@@ -45,7 +45,7 @@ grep -q test-other "$KD/authorized_keys" && bad "a removed key was copied in aga
 
 echo "== start"
 podman network create $NET >/dev/null
-podman run -d --name $P-store --network $NET -v "$T/hub:/etc/mailhub:z" localhost/mailhub-store:dev >/dev/null
+podman run -d --name $P-store --network $NET --network-alias store -v "$T/hub:/etc/mailhub:z" localhost/mailhub-store:dev >/dev/null
 mkdir -p -m 700 "$T/setup"; echo testkey123 > "$T/setup/token"; chmod 600 "$T/setup/token"
 mkdir -p -m 755 "$T/relay"
 podman run -d --name $P-desktop --network $NET -v "$KD:/etc/mailhub-ssh:ro,z" -v "$T/setup:/etc/mailhub-setup:ro,z" \
@@ -109,7 +109,8 @@ as key tb 'pkill -x thunderbird || pkill -f /usr/lib/thunderbird/thunderbird' >/
 sleep 3
 wait_for 30 tb_running && ok "Thunderbird starts again after it is closed" || bad "Thunderbird restart"
 
-# The Thunderbird relay: relay.toml (from the admin UI) is applied to the profile, Thunderbird restarted
+# The Thunderbird relay: relay.toml (from the admin UI) is applied to the profile, Thunderbird restarted,
+# and the messages Thunderbird stores for the account are delivered to the store
 as key tb 'mkdir -p ~/.thunderbird/relaytest.default/ImapMail/imap.gmail.com && cat > ~/.thunderbird/relaytest.default/prefs.js' <<'PREFS' 2>/dev/null
 user_pref("mail.accountmanager.accounts", "account1");
 user_pref("mail.account.account1.server", "server1");
@@ -118,12 +119,30 @@ user_pref("mail.server.server1.hostname", "imap.gmail.com");
 user_pref("mail.server.server1.userName", "me@gmail.com");
 user_pref("mail.server.server1.directory-rel", "[ProfD]ImapMail/imap.gmail.com");
 PREFS
-printf '[[relay]]\nprofile = "relaytest.default"\nserver = "server1"\nlabel = "me"\ndeliver = "sim"\n' > "$T/relay/relay.toml"
+printf '[[relay]]\nprofile = "relaytest.default"\nserver = "server1"\nlabel = "me"\ndeliver = "simguru"\n' > "$T/relay/relay.toml"
 want=$(sha256sum < "$T/relay/relay.toml" | cut -c1-16)
 applied() { as key tb "grep -qx 'applied=$want' ~/.mailhub-relay-status"; }
 wait_for 60 applied && ok "relay.toml is applied in the desktop" || bad "relay not applied: $(as key tb 'cat ~/.mailhub-relay-status' 2>&1)"
-as key tb 'grep -qx ok=1 ~/.mailhub-relay-status && grep -q "imap://sim@store/INBOX" ~/.thunderbird/relaytest.default/ImapMail/imap.gmail.com/msgFilterRules.dat && grep -q "\"store\"" ~/.thunderbird/relaytest.default/prefs.js' 2>/dev/null \
-  && ok "the copy filter and the hub account are in the profile" || bad "relay result: $(as key tb 'cat ~/.mailhub-relay-status' 2>&1)"
+as key tb 'grep -qx ok=1 ~/.mailhub-relay-status && grep -q "maildirstore" ~/.thunderbird/relaytest.default/prefs.js && grep -q relaytest.default/ImapMail/imap.gmail.com ~/.mailhub-watch.json' 2>/dev/null \
+  && ok "the account keeps one file per message and is watched" || bad "relay result: $(as key tb 'cat ~/.mailhub-relay-status ~/.mailhub-watch.json' 2>&1)"
+# store messages as Thunderbird does (tmp/, then renamed into cur/), with the preload library
+as key tb 'LD_PRELOAD=/usr/local/lib/mailhub/libmailhub-tbwatch.so MAILHUB_TBWATCH_LOG=$HOME/.mailhub-tbwatch.log python3 -' <<'PY' 2>/dev/null
+import os
+d = os.path.expanduser("~/.thunderbird/relaytest.default/ImapMail/imap.gmail.com")
+for i, folder in enumerate(("INBOX", "My Label", "Work.sbd/Projects", "[Gmail].sbd/All Mail")):
+    for s in ("tmp", "cur"):
+        os.makedirs(os.path.join(d, folder, s), exist_ok=True)
+    t = os.path.join(d, folder, "tmp", str(i))
+    open(t, "w").write(f"Message-ID: <tbw{i}@test>\nFrom: a@example.com\nSubject: tbwatch {i}\n\nhello\n")
+    os.rename(t, os.path.join(d, folder, "cur", str(i)))
+PY
+found() { [ "$(podman exec $P-store doveadm search -u simguru mailbox "$1" header Subject "$2" 2>/dev/null | wc -l)" = 1 ]; }
+delivered() { found INBOX "tbwatch 0" && found "My Label" "tbwatch 1" && found Work/Projects "tbwatch 2"; }
+wait_for 30 delivered && ok "stored messages are delivered, into INBOX and the labels' folders" \
+  || bad "tbwatch delivery: $(podman exec $P-store doveadm mailbox list -u simguru 2>&1 | tr '\n' ' ') $(podman logs $P-desktop 2>&1 | grep tbwatch | tail -5)"
+[ "$(podman exec $P-store doveadm search -u simguru all header Subject "tbwatch 3" 2>/dev/null | wc -l)" = 0 ] \
+  && as key tb 'grep -qx delivered=3 ~/.mailhub-tbwatch-status' 2>/dev/null \
+  && ok "All Mail is left out; the status counts 3" || bad "status: $(as key tb 'cat ~/.mailhub-tbwatch-status' 2>&1)"
 wait_for 40 tb_running && as key tb '! test -e /run/user/1000/mailhub-tb-hold' 2>/dev/null \
   && ok "Thunderbird runs again afterwards" || bad "Thunderbird not back after the relay was applied"
 as key tb 'rm -rf ~/.thunderbird/relaytest.default' 2>/dev/null

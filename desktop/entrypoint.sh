@@ -38,15 +38,18 @@ rm -rf /home/tb/.xpra/* /run/user/1000/xpra
   done
 ) &
 # The Thunderbird relay (admin UI, Thunderbird relay): when the admin's
-# relay.toml changes, stop Thunderbird, apply it to the profile, and let
-# mailhub-thunderbird start it again. The result is left in the home, which
-# the admin service reads, to show on its page.
+# relay.toml changes (or mailhub-relay-apply does), stop Thunderbird, apply
+# it to the profile, and let mailhub-thunderbird start it again. The result
+# is left in the home, which the admin service reads, to show on its page.
 (
   RELAY=/etc/mailhub-relay/relay.toml HOLD=/run/user/1000/mailhub-tb-hold ST=/home/tb/.mailhub-relay-status
+  version=$(mailhub-relay-apply --version)
   while :; do
     want=$(cat $RELAY 2>/dev/null | sha256sum | cut -c1-16)
     have=$(sed -n 's/^applied=//p' $ST 2>/dev/null || true)
-    if [ "$want" != "$have" ] && { [ -e $RELAY ] || [ -e $ST ]; } \
+    hadv=$(sed -n 's/^version=//p' $ST 2>/dev/null || true)
+    if { [ "$want" != "$have" ] || { [ -e $RELAY ] && [ "$version" != "$hadv" ]; }; } \
+       && { [ -e $RELAY ] || [ -e $ST ]; } \
        && ls /home/tb/.thunderbird/*/prefs.js >/dev/null 2>&1; then
       install -o tb -g tb -m 600 /dev/null $HOLD
       tb() { pkill "$@" -u tb -x thunderbird; pkill "$@" -u tb -f '^/usr/lib/thunderbird/thunderbird'; }
@@ -57,15 +60,25 @@ rm -rf /home/tb/.xpra/* /run/user/1000/xpra
       tb -KILL 2>/dev/null || true
       sleep 1
       if out=$(runuser -u tb -- mailhub-relay-apply $RELAY /home/tb/.thunderbird 2>&1); then
-        printf 'applied=%s\nwhen=%s\nok=1\n%s\n' "$want" "$(date -u +%FT%TZ)" "$out" > $ST.tmp
+        printf 'applied=%s\nwhen=%s\nok=1\nversion=%s\n%s\n' "$want" "$(date -u +%FT%TZ)" "$version" "$out" > $ST.tmp
       else
-        printf 'applied=%s\nwhen=%s\nok=0\n%s\n' "$want" "$(date -u +%FT%TZ)" "$out" > $ST.tmp
+        printf 'applied=%s\nwhen=%s\nok=0\nversion=%s\n%s\n' "$want" "$(date -u +%FT%TZ)" "$version" "$out" > $ST.tmp
       fi
       chown tb:tb $ST.tmp; chmod 644 $ST.tmp; mv $ST.tmp $ST
       echo "mailhub-desktop: relay settings applied: $(tr '\n' ' ' < $ST)" >&2
       rm -f $HOLD
     fi
     sleep 5
+  done
+) &
+# mailhub-tbwatch: deliver the messages Thunderbird keeps for the relayed
+# accounts (listed by mailhub-relay-apply in .mailhub-watch.json) to the hub.
+(
+  while :; do
+    runuser -u tb -- env HOME=/home/tb MAILHUB_TBWATCH_LOG=/home/tb/.mailhub-tbwatch.log \
+      ${MAILHUB_STORE_HOST:+MAILHUB_STORE_HOST=$MAILHUB_STORE_HOST} mailhub-tbwatch /home/tb/.mailhub-watch.json || true
+    echo "mailhub-desktop: mailhub-tbwatch ended; starting it again in 10 s" >&2
+    sleep 10
   done
 ) &
 (
