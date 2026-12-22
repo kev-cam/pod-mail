@@ -173,20 +173,23 @@ st = subprocess.run(["podman", "exec", f"{P}-admin", "stat", "-c", "%a %u", "/va
                     capture_output=True, text=True).stdout.split()
 ok(st == ["400", "5001"], f"client secret kept for the fetcher only ({' '.join(st)})")
 
-# --- the account; fetching stays off until signed in
-s, loc, d, _ = follow(*req("POST", "/accounts/save", acct_form())[:3])
+# --- the account: as in Thunderbird, Save on an OAuth2 account opens Google's sign-in
+s, _, d, _ = req("GET", "/accounts/edit")
+ok("Normal password" in d and "OAuth2 (Google)" in d and "Save and sign in" not in d and "class=steps" not in d,
+   "the form offers Thunderbird's choices, with one Save button")
+s, loc, d, _ = req("POST", "/accounts/save", acct_form())
 a = open(os.path.join(T, "hub", "accounts.d", "gm.toml")).read()
-ok('auth = "google"' in a and "enabled = false" in a and "until you sign in with Google" in d,
-   "saved with Google sign-in; fetching off until signed in")
+ok(s == 303 and loc.startswith(f"http://{P}-fake:8099/auth?") and 'auth = "google"' in a and "enabled = false" in a,
+   "Save goes to Google's sign-in, the settings kept with fetching off until signed in")
 s, _, d, _ = req("GET", "/accounts/edit?name=gm")
 ok(f"form-action 'self' http://{P}-fake:8099;" in CSP, "the account page lets its form go on to Google's sign-in page")
 s, _, d, _ = req("GET", "/users")
 ok("form-action 'self';" in CSP, "other pages keep form-action 'self' only")
 s, _, d, _ = req("GET", "/accounts/edit?name=gm")
-ok("<b>not signed in yet</b>" in d and "nothing to test until step 2" in d and "<button name=action value=test>" not in d,
-   "before sign-in: the steps say so and there is no Google Test button")
+ok("Save opens Google's sign-in page" in d and "data-auth=google>Test sign-in" not in d,
+   "before sign-in: one line says Save signs in, and there is no Google Test button")
 s, _, d, _ = req("POST", "/accounts/save", acct_form(action="test"))
-ok("nothing to test" in d and "Save and sign in with Google first" in d, "Test before sign-in says what to do")
+ok("Not signed in to Google yet: click Save" in d, "Test before sign-in says what to do")
 s, _, d, _ = req("POST", "/accounts/save", acct_form(password="x"))
 ok("leave the password empty" in d, "a password with Google sign-in is refused")
 s, _, d, _ = req("POST", "/accounts/save", acct_form(action="google"), host="hub.example:10190")
@@ -196,7 +199,7 @@ def start():
     s, loc, _, _ = req("POST", "/accounts/save", acct_form(action="google"))
     return s, loc, dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(loc).query))
 s, loc, q = start()
-ok(s == 303 and loc.startswith(f"http://{P}-fake:8099/auth?"), "Save and sign in with Google goes to the consent page")
+ok(s == 303 and loc.startswith(f"http://{P}-fake:8099/auth?"), "Sign in again goes to the consent page")
 ok(q.get("redirect_uri") == "http://127.0.0.1:10190/oauth/google/callback" and q.get("code_challenge_method") == "S256"
    and "https://mail.google.com/" in q.get("scope", "") and q.get("access_type") == "offline"
    and q.get("login_hint") == "me.test@gmail.com" and len(q.get("state", "")) > 20,
@@ -207,7 +210,8 @@ ok("not started here" in d and not os.path.exists("/nonexistent"), "a forged sta
 s, loc, q = start()
 open(os.path.join(T, "out", "email"), "w").write("other@gmail.com\n")
 s, loc, d, _ = follow(*req("GET", "/oauth/google/callback?" + urllib.parse.urlencode({"state": q["state"], "code": "code-1"}))[:3])
-ok("as other@gmail.com" in d and "nothing saved" in d, "signed in to Google as another address: nothing saved")
+ok("as other@gmail.com" in d and "nothing saved" in d and "Account gm" in d,
+   "signed in to Google as another address: nothing saved, back on the account page")
 open(os.path.join(T, "out", "email"), "w").write("me.test@gmail.com\n")
 s, loc, q = start()
 s, loc, d, _ = follow(*req("GET", "/oauth/google/callback?" + urllib.parse.urlencode({"state": "x" + q["state"], "code": "code-1"}))[:3])
@@ -227,9 +231,11 @@ a = open(os.path.join(T, "hub", "accounts.d", "gm.toml")).read()
 rt = subprocess.run(["podman", "exec", f"{P}-admin", "cat", "/var/lib/mailhub/secrets/gm"], capture_output=True, text=True).stdout
 ok("enabled = true" in a and rt.strip() == "rt-1", "refresh token kept for the fetcher; fetching on")
 s, _, d, _ = req("GET", "/accounts/edit?name=gm")
-ok("<b>signed in to Google</b>" in d and "<option value='google' selected>" in d
-   and "<div class=steps data-auth=password hidden>" in d and "<div class=steps data-auth=google>" in d,
-   "the account page shows it is signed in, with the Google steps only")
+ok("Signed in with Google." in d and "Sign in again" in d and "<option value='google' selected>" in d
+   and "<div data-auth=password hidden>" in d and "data-auth=google>Test sign-in" in d,
+   "the account page shows it is signed in, with Sign in again and Test, password field hidden")
+s, loc, d, _ = req("POST", "/accounts/save", acct_form())
+ok(s == 303 and loc == "/accounts?k=ok&m=Saved+gm.", "once signed in, Save just saves")
 s, _, d, _ = req("POST", "/accounts/save", acct_form(action="test"))
 ok(f"me.test@gmail.com reached {P}-fake. Folders: INBOX, [Gmail]/All Mail" in d, "Test sign-in uses XOAUTH2")
 
@@ -258,7 +264,12 @@ ok(not any(t in al.stdout + al.stderr for t in ("rt-1", "sec-xyz", "code-1")) an
 # --- imported from Thunderbird with OAuth: Google sign-in chosen
 s, _, d, _ = req("GET", "/accounts/edit?" + urllib.parse.urlencode({"import": 1, "name": "g2", "host": "imap.gmail.com",
                                                                      "tls": "ssl", "username": "x@gmail.com", "oauth": 1}))
-ok("<option value='google' selected>" in d and "apppasswords" in d, "an imported OAuth account gets Google sign-in (and the app-password link)")
+ok("<option value='google' selected>" in d and "then Save to sign in with Google" in d,
+   "an imported OAuth account gets OAuth2")
+s, _, d, _ = req("GET", "/accounts/edit?" + urllib.parse.urlencode({"import": 1, "name": "g3", "host": "imap.gmail.com",
+                                                                     "tls": "ssl", "username": "y@gmail.com"}))
+ok("<option value='password' selected>" in d and "apppasswords" in d,
+   "imported with a normal password: kept, with the Gmail app-password link")
 print("ALL PASS" if not fail else "SOME FAILED")
 sys.exit(fail)
 PY
