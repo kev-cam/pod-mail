@@ -593,11 +593,25 @@ SHOW_JS = """document.querySelectorAll("form").forEach(function (form) {
   });
   pws[0].insertAdjacentElement("afterend", b);
 });
+// The account form shows the steps, fields and buttons for the Sign-in chosen.
+document.querySelectorAll("select[name=auth]").forEach(function (sel) {
+  var form = sel.form;
+  sel.addEventListener("change", function () {
+    form.querySelectorAll("[data-auth]").forEach(function (el) {
+      el.hidden = el.getAttribute("data-auth") !== sel.value;
+    });
+    if (sel.value === "google")
+      form.querySelectorAll("input[name=password]").forEach(function (i) { i.value = ""; });
+  });
+});
 """
 
 CSS = """
 .hint{margin:.1em 0 .6em 11em;font-size:.9em} .hint:not(.muted){background:#fff7d6;padding:.4em .6em;border-radius:4px}
 .pwtoggle{margin-left:.4em;padding:.15em .6em;font-size:.85em}
+[hidden]{display:none!important}
+.steps{margin:.8em 0;padding:.5em .9em;background:#eef4ff;border-left:3px solid #4a7bd0;border-radius:4px}
+.steps ol{margin:.3em 0 .3em 1.2em;padding:0} .steps li{margin:.15em 0} .steps p{margin:.3em 0}
 body{font:15px/1.45 system-ui,sans-serif;margin:0;background:#f6f7f9;color:#1d2330}
 header{background:#1d2330;color:#fff;padding:.6em 1.2em;display:flex;gap:1.5em;align-items:center}
 header a{color:#cfe0ff;text-decoration:none} header a.on{color:#fff;font-weight:600}
@@ -822,8 +836,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         f"<script src='/show-password.js' defer></script></head>"
                         f"<body><header><b>mailhub</b>{nav}</header><main>{note}{body}</main></body></html>")
 
-    def flash(self, path, kind, text):
-        q = urllib.parse.urlencode({"k": kind, "m": text})
+    def flash(self, path, kind, text, **extra):
+        q = urllib.parse.urlencode({**extra, "k": kind, "m": text})
         self.redirect(f"{path}?{q}")
 
     def query(self):
@@ -885,7 +899,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     note += (" Thunderbird signs in to this one with the provider's web sign-in (OAuth): "
                              "here use an app password (for Gmail: Google Account → Security → App passwords).")
                 return self.account_page(sess, None, values=v, msg=("ok", note))
-            return self.account_page(sess, q.get("name"))
+            return self.account_page(sess, q.get("name"), msg=self.msg_from_query())
         if path == "/accounts/import":
             return self.import_page(sess)
         if path == "/accounts/google":
@@ -1274,9 +1288,27 @@ from a browser on the hub's machine (http://127.0.0.1:{esc(port)}/) or in the de
         except OSError as e:
             return self.flash("/accounts", "err", f"cannot save: {e}")
         log.info("account %s: signed in with Google", a["name"])
-        self.flash("/accounts", "ok", f"{a['name']}: signed in with Google" +
-                   ("; the fetcher starts within a few seconds." if a["enabled"] else
-                    ". Change the default admin password, then turn fetching on."))
+        kind, text = self.google_test(a)
+        if kind == "ok":
+            text = "Signed in with Google and tested: " + text + "." + (
+                " The fetcher starts within a few seconds." if a["enabled"] else
+                " Change the default admin password, then tick Fetching on and Save.")
+        else:
+            text = "Google sign-in stored, but the test failed: " + text
+        self.flash("/accounts/edit", kind, text, name=a["name"])
+
+    def google_test(self, a):
+        """Sign in to the account's IMAP server with its stored Google sign-in: (kind, message)."""
+        site = self.app.site
+        try:
+            with open(site.secret_path(a["name"]), encoding="utf-8") as fh:
+                tok = google_access_token(site.google_cfg(), fh.read().strip())
+            folders = imap_login(a["host"], a.get("port", 993 if a["tls"] == "ssl" else 143),
+                                 a["username"], None, a["tls"], a.get("tls_verify", True), True,
+                                 oauth_token=tok)
+            return "ok", f"{a['username']} reached {a['host']}. Folders: " + ", ".join(folders[:40])
+        except Exception as e:
+            return "err", f"Sign-in failed: {e}"
 
     def desktop_profiles(self):
         """[(label, prefs.js path)] for the Thunderbird profiles in the desktop."""
@@ -1346,14 +1378,35 @@ each account is added with its own password here, which the fetcher keeps.</p>
 <button>Read it</button></fieldset></form>"""
         self.page("Import", body, sess, "/accounts", msg, code)
 
-    def google_hint(self, v, name):
+    def signin_steps(self, v, name, stored_auth):
+        """What to do next, for each Sign-in choice; the page shows the one chosen."""
         site = self.app.site
-        signed = name and v.get("auth") == "google" and os.path.exists(site.secret_path(name))
-        state = ("signed in to Google; sign in again to replace it" if signed else
-                 "not signed in yet: use Save and sign in with Google")
-        ready = ("" if site.google_cfg() else
-                 ' First <a href="/accounts/google">set up Google sign-in</a> (once per hub).')
-        return (f'<p class="hint muted">With Google sign-in: no password here, {state}.{ready}</p>')
+        signed = bool(name) and stored_auth == "google" and os.path.exists(site.secret_path(name))
+        cur = v.get("auth", "password")
+        hide = lambda mode: "" if cur == mode else " hidden"
+        if not site.google_cfg():
+            g = ['<a href="/accounts/google">Set up Google sign-in</a> first (once per hub), then come back here.']
+        else:
+            g = []
+        g += ["Fill in <b>Deliver to</b> and the other settings below.",
+              "Click <b>Save and sign in with Google</b>. Google's page opens: pick "
+              f"<b>{esc(v.get('username') or 'this account')}</b> and allow access. If Google warns that the app "
+              "is not verified, choose Continue (it is your own client).",
+              "You come back to this page and the hub tests the sign-in at once: a green note lists the "
+              "mailbox folders. A red note says what went wrong."]
+        status = ("Status: <b>signed in to Google</b>. <b>Test sign-in</b> checks it again now; Google ends "
+                  "it after 7 days while your Google app is in testing, then sign in again." if signed else
+                  "Status: <b>not signed in yet</b>, so there is nothing to test until step "
+                  f"{len(g) - 1} is done.")
+        p = ["Enter the password." + (" For Gmail that is an app password (see the note above)."
+                                       if re.search(r"(^|\.)(gmail|googlemail)\.com$", str(v.get("host", "")).lower())
+                                       else ""),
+             "Click <b>Test sign-in</b>: the hub signs in to the server now and lists its folders. Nothing is saved.",
+             "Click <b>Save</b>. If <b>Fetching on</b> is ticked, fetching starts within a few seconds."]
+        ol = lambda steps: "<ol>" + "".join(f"<li>{s}</li>" for s in steps) + "</ol>"
+        return (f'<div class=steps data-auth=password{hide("password")}><b>Next steps (password)</b>{ol(p)}</div>'
+                f'<div class=steps data-auth=google{hide("google")}><b>Next steps (Google sign-in)</b>'
+                f'{ol(g)}<p>{status}</p></div>'), signed
 
     @staticmethod
     def gmail_hint(v):
@@ -1387,7 +1440,8 @@ each account is added with its own password here, which the fetcher keeps.</p>
             return f"<input type=checkbox name={key} value=yes{' checked' if v.get(key, True) else ''}>"
 
         new = a is None
-        name_field = (f"<input type=text name=name value='{esc(v.get('name', ''))}' required>"
+        steps, signed = self.signin_steps(v, None if new else name, (a or {}).get("auth", "password"))
+        name_field =(f"<input type=text name=name value='{esc(v.get('name', ''))}' required>"
                       f"<input type=hidden name=new value=1>" if new else
                       f"<b>{esc(name)}</b><input type=hidden name=name value='{esc(name)}'>")
         stored = (not new) and os.path.exists(site.secret_path(name))
@@ -1405,8 +1459,10 @@ each account is added with its own password here, which the fetcher keeps.</p>
 <label><span>Check certificate</span>{chk('tls_verify')}</label>
 <label><span>Login</span><input type=text name=username value="{esc(v.get('username', ''))}" required autocomplete=off></label>
 <label><span>Sign-in</span>{sel('auth', [('password', 'password'), ('google', 'Google sign-in (OAuth)')])}</label>
+<div data-auth=password{'' if v.get('auth', 'password') == 'password' else ' hidden'}>
 <label><span>Password</span><input type=password name=password autocomplete=new-password> <span class=muted>{pw_note}</span></label>
-{self.gmail_hint(v)}{self.google_hint(v, name if not new else None)}
+{self.gmail_hint(v)}</div>
+<p class="hint muted" data-auth=google{'' if v.get('auth') == 'google' else ' hidden'}>No password with Google sign-in: Google's own page asks you.</p>
 <label><span>Folders</span><input type=text name=folders value="{esc(', '.join(v.get('folders', ['INBOX'])))}"> <span class=muted>comma-separated</span></label>
 <label><span>Deliver to</span>{sel('deliver', [(t, t) for t in targets])}</label>
 <label><span>After fetching</span>{sel('after', [('keep', 'keep on the server, unread'), ('delete', 'delete from the server')])}</label>
@@ -1414,8 +1470,11 @@ each account is added with its own password here, which the fetcher keeps.</p>
 <label><span>Push (IDLE)</span>{chk('idle')} <span class=muted>else poll every</span>
 <input type=number name=poll_seconds min=30 value="{esc(v.get('poll_seconds', 300))}" style="width:6em"> s</label>
 <label><span>Fetching on</span>{chk('enabled')}</label>
-<button name=action value=save>Save</button> <button name=action value=test>Test sign-in</button>
-<button name=action value=google>Save and sign in with Google</button>
+{steps}
+<button name=action value=save>Save</button>
+<button name=action value=test data-auth=password{'' if v.get('auth', 'password') == 'password' else ' hidden'}>Test sign-in</button>
+<span data-auth=google{'' if v.get('auth') == 'google' else ' hidden'}><button name=action value=google>Save and sign in with Google</button>
+{'<button name=action value=test>Test sign-in</button>' if signed else ''}</span>
 </fieldset></form>{del_form}"""
         self.page("Account", body, sess, "/accounts", msg)
 
@@ -1494,18 +1553,10 @@ each account is added with its own password here, which the fetcher keeps.</p>
             token_there = editing and existing.get("auth") == "google" and os.path.exists(site.secret_path(a["name"]))
             if f.get("action") == "test":
                 if not token_there:
-                    return self.account_page(sess, a["name"] if editing else None, values=a,
-                                             msg=("err", "not signed in to Google yet"))
-                try:
-                    with open(site.secret_path(a["name"]), encoding="utf-8") as fh:
-                        tok = google_access_token(site.google_cfg(), fh.read().strip())
-                    folders = imap_login(a["host"], a.get("port", 993 if a["tls"] == "ssl" else 143),
-                                         a["username"], None, a["tls"], a.get("tls_verify", True), True,
-                                         oauth_token=tok)
-                    msg = ("ok", "Signed in with Google. Folders: " + ", ".join(folders[:40]))
-                except Exception as e:
-                    msg = ("err", f"Sign-in failed: {e}")
-                return self.account_page(sess, a["name"], values=a, msg=msg)
+                    return self.account_page(sess, a["name"] if editing else None, values=a, msg=(
+                        "err", "Not signed in to Google yet, so there is nothing to test: click "
+                               "Save and sign in with Google first (it tests the sign-in when you come back)."))
+                return self.account_page(sess, a["name"], values=a, msg=self.google_test(a))
             if f.get("action") == "google":
                 return self.google_start(sess, a, existing)
             if not token_there:
