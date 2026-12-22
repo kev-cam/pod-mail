@@ -270,6 +270,25 @@ s, _, d, _ = req("GET", "/accounts/edit?" + urllib.parse.urlencode({"import": 1,
                                                                      "tls": "ssl", "username": "y@gmail.com"}))
 ok("<option value='password' selected>" in d and "apppasswords" in d,
    "imported with a normal password: kept, with the Gmail app-password link")
+
+# --- the client forgotten in the UI: OAuth2 is no longer offered
+s, loc, d, _ = follow(*req("POST", "/accounts/google/remove", {"csrf": csrf()})[:3])
+ok("tick sure" in d and os.path.exists(os.path.join(T, "hub", "google.toml")), "removing needs sure")
+s, loc, d, _ = follow(*req("POST", "/accounts/google/remove", {"csrf": csrf(), "confirm": "yes"})[:3])
+left = subprocess.run(["podman", "exec", f"{P}-admin", "ls", "/var/lib/mailhub/secrets"], capture_output=True, text=True).stdout
+ok("client forgotten" in d and not os.path.exists(os.path.join(T, "hub", "google.toml"))
+   and ".google-client-secret" not in left, "Forget this client removes google.toml and its secret")
+ok('href="/accounts/google"' not in d, "the Accounts page no longer links the Google page")
+s, _, d, _ = req("GET", "/accounts/edit")
+ok("<label hidden><span>Authentication</span>" in d, "a new account has no Authentication choice")
+s, _, d, _ = req("GET", "/accounts/edit?name=gm")
+ok("<label><span>Authentication</span>" in d and "No Google client is set up" in d,
+   "an account still on OAuth2 shows the choice and says to switch")
+s, loc, d, _ = follow(*req("POST", "/accounts/save", acct_form(name="g4", new="1"))[:3])
+ok("no Google client" in d and "Account g4" in d, "saving OAuth2 without a client stays on the account page")
+s, _, d, _ = req("GET", "/accounts/edit?" + urllib.parse.urlencode({"import": 1, "name": "g5", "host": "imap.gmail.com",
+                                                                     "tls": "ssl", "username": "z@gmail.com", "oauth": 1}))
+ok("<option value='password' selected>" in d and "relay it" in d, "an imported OAuth account: app password or relay")
 print("ALL PASS" if not fail else "SOME FAILED")
 sys.exit(fail)
 PY

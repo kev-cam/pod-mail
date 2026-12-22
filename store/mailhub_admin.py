@@ -259,6 +259,14 @@ class Site:
                 self.write_atomic(self.secret_path(GOOGLE_SECRET_NAME), secret, mode=0o400, uid=FETCHER_UID)
             self.write_atomic(path, text)
 
+    def remove_google(self):
+        with self.lock():
+            for path in (os.path.join(self.root, "google.toml"), self.secret_path(GOOGLE_SECRET_NAME)):
+                try:
+                    os.remove(path)
+                except FileNotFoundError:
+                    pass
+
     def save_account(self, acct, password=None):
         name = acct["name"]
         with self.lock():
@@ -894,9 +902,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             q = self.query()
             if q.get("import"):         # a new account filled in from Thunderbird's settings
                 v = {k: q[k] for k in ("name", "host", "tls", "port", "username") if q.get(k)}
-                if q.get("oauth"):
+                if q.get("oauth") and self.app.site.google_cfg():
                     v["auth"] = "google"
                     note = "From Thunderbird (OAuth2): choose who it delivers to, then Save to sign in with Google."
+                elif q.get("oauth"):
+                    v["auth"] = "password"
+                    note = ("From Thunderbird, which signs in to this one with OAuth2: here it needs an app "
+                            "password (Gmail), or let the desktop's Thunderbird relay it.")
                 else:
                     v["auth"] = "password"
                     note = "From Thunderbird: enter the password, choose who it delivers to, then Save."
@@ -946,6 +958,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                   "/accounts/delete": lambda: self.account_delete(f),
                   "/accounts/import": lambda: self.import_page(sess, f),
                   "/accounts/google/save": lambda: self.google_save(f),
+                  "/accounts/google/remove": lambda: self.google_remove(f),
                   "/keys/add": lambda: self.key_add(f),
                   "/keys/delete": lambda: self.key_delete(f)}
         if path not in routes:
@@ -1187,7 +1200,8 @@ a mail user (a mail login, never a system account), and signs in here with this 
 <table><tr><th>Account</th><th>Login</th><th>Folders</th><th>Delivers to</th><th>Fetching</th><th></th></tr>
 {rows or '<tr><td colspan=6>No accounts yet.</td></tr>'}</table>
 <p class=muted>The fetcher picks up a change within a few seconds. <a href="/accounts/edit">Add an account</a>
-· <a href="/accounts/import">Import from Thunderbird</a> · <a href="/accounts/google">Google sign-in</a></p>"""
+· <a href="/accounts/import">Import from Thunderbird</a>{' · <a href="/accounts/google">Google sign-in</a>'
+                                                            if self.app.site.google_cfg() else ''}</p>"""
         self.page("Accounts", body, sess, "/accounts", self.msg_from_query())
 
     # --- Google sign-in
@@ -1213,7 +1227,10 @@ from a browser on the hub's machine (http://127.0.0.1:{esc(port)}/) or in the de
 <label><span>Client ID</span><input type=text name=client_id value="{esc(cfg.get('client_id', ''))}" required size=60 autocomplete=off></label>
 <label><span>Client secret</span><input type=password name=client_secret autocomplete=new-password>
  <span class=muted>{'leave empty to keep the stored one' if cfg.get('client_secret') else ''}</span></label>
-<button>Save</button></fieldset></form>"""
+<button>Save</button></fieldset></form>""" + ("" if not cfg else f"""
+<h2>Remove</h2><form method=post action="/accounts/google/remove"><input type=hidden name=csrf value="{esc(sess['csrf'])}">
+<label class=inline><input type=checkbox name=confirm value=yes> sure</label> <button>Forget this client</button>
+<p class=muted>Accounts using OAuth2 stop fetching until they are switched to a normal password.</p></form>""")
         self.page("Google sign-in", body, sess, "/accounts", msg, code)
 
     def google_save(self, f):
@@ -1229,6 +1246,16 @@ from a browser on the hub's machine (http://127.0.0.1:{esc(port)}/) or in the de
             return self.flash("/accounts/google", "err", f"cannot save: {e}")
         log.info("Google sign-in client set")
         self.flash("/accounts/google", "ok", "Saved. Now open a Gmail account, choose Authentication: OAuth2 and click Save.")
+
+    def google_remove(self, f):
+        if f.get("confirm") != "yes":
+            return self.flash("/accounts/google", "err", "tick sure to forget the client")
+        try:
+            self.app.site.remove_google()
+        except OSError as e:
+            return self.flash("/accounts/google", "err", f"cannot remove: {e}")
+        log.info("Google sign-in client removed")
+        self.flash("/accounts", "ok", "Google client forgotten; OAuth2 is no longer offered.")
 
     def loopback_base(self):
         """http://127.0.0.1:PORT as the browser used it, or None if not this machine's own address."""
@@ -1385,7 +1412,10 @@ each account is added with its own password here, which the fetcher keeps.</p>
     def oauth_note(self, v, name, stored_auth):
         """One line under OAuth2, as Thunderbird does it: Save opens Google's sign-in."""
         signed = bool(name) and stored_auth == "google" and os.path.exists(self.app.site.secret_path(name))
-        if signed:
+        if not self.app.site.google_cfg():
+            text = ("No Google client is set up on this hub: choose Normal password (a Gmail app password), "
+                    "or delete this account if the desktop's Thunderbird relays its mail.")
+        elif signed:
             text = ("Signed in with Google. "
                     "<button name=action value=google>Sign in again</button>")
         else:
@@ -1450,7 +1480,7 @@ each account is added with its own password here, which the fetcher keeps.</p>
 <label><span>Port</span><input type=number name=port min=1 max=65535 value="{esc(v.get('port', ''))}" placeholder="default"></label>
 <label><span>Check certificate</span>{chk('tls_verify')}</label>
 <label><span>Login</span><input type=text name=username value="{esc(v.get('username', ''))}" required autocomplete=off></label>
-<label><span>Authentication</span>{sel('auth', [('password', 'Normal password'), ('google', 'OAuth2 (Google)')])}</label>
+<label{'' if site.google_cfg() or v.get('auth') == 'google' else ' hidden'}><span>Authentication</span>{sel('auth', [('password', 'Normal password'), ('google', 'OAuth2 (Google)')])}</label>
 <div data-auth=password{'' if v.get('auth', 'password') == 'password' else ' hidden'}>
 <label><span>Password</span><input type=password name=password autocomplete=new-password> <span class=muted>{pw_note}</span></label>
 {self.gmail_hint(v)}</div>
@@ -1556,8 +1586,9 @@ each account is added with its own password here, which the fetcher keeps.</p>
                     except OSError as e:
                         return self.flash("/accounts", "err", f"cannot save: {e}")
                 if not site.google_cfg().get("client_secret"):
-                    return self.flash("/accounts/google", "err", f"Saved {a['name']}. OAuth2 needs this one-time "
-                                      "setup first; then open the account and click Save again.")
+                    return self.flash("/accounts/edit", "err", f"Saved {a['name']}, fetching off: no Google client "
+                                      "is set up on this hub, so OAuth2 cannot sign in. Choose Normal password.",
+                                      name=a["name"])
                 return self.google_start(sess, a, existing)
             try:
                 site.save_account(a)
