@@ -41,16 +41,22 @@ rm -rf /home/tb/.xpra/* /run/user/1000/xpra
 # relay.toml changes (or mailhub-relay-apply does), stop Thunderbird, apply
 # it to the profile, and let mailhub-thunderbird start it again. The result
 # is left in the home, which the admin service reads, to show on its page.
+# The same for the hub users' filters (mailhub-tbfilters): their "Hub
+# filters" accounts are added, and a change made on the hub brought in.
 (
   RELAY=/etc/mailhub-relay/relay.toml HOLD=/run/user/1000/mailhub-tb-hold ST=/home/tb/.mailhub-relay-status
   version=$(mailhub-relay-apply --version)
+  tbf() { runuser -u tb -- env HOME=/home/tb MAILHUB_SPOOL=/var/spool/mailhub mailhub-tbfilters "$@"; }
   while :; do
     want=$(cat $RELAY 2>/dev/null | sha256sum | cut -c1-16)
     have=$(sed -n 's/^applied=//p' $ST 2>/dev/null || true)
     hadv=$(sed -n 's/^version=//p' $ST 2>/dev/null || true)
+    relay=
     if { [ "$want" != "$have" ] || { [ -e $RELAY ] && [ "$version" != "$hadv" ]; }; } \
-       && { [ -e $RELAY ] || [ -e $ST ]; } \
-       && ls /home/tb/.thunderbird/*/prefs.js >/dev/null 2>&1; then
+       && { [ -e $RELAY ] || [ -e $ST ]; }; then relay=1; fi
+    filters=
+    if ls /home/tb/.thunderbird/*/prefs.js >/dev/null 2>&1 && why=$(tbf needed 2>&1); then filters=1; fi
+    if [ -n "$relay$filters" ] && ls /home/tb/.thunderbird/*/prefs.js >/dev/null 2>&1; then
       install -o tb -g tb -m 600 /dev/null $HOLD
       tb() { pkill "$@" -u tb -x thunderbird; pkill "$@" -u tb -f '^/usr/lib/thunderbird/thunderbird'; }
       tb -TERM 2>/dev/null || true
@@ -59,13 +65,18 @@ rm -rf /home/tb/.xpra/* /run/user/1000/xpra
             && [ $n -lt 30 ]; do sleep 1; n=$((n + 1)); done
       tb -KILL 2>/dev/null || true
       sleep 1
-      if out=$(runuser -u tb -- mailhub-relay-apply $RELAY /home/tb/.thunderbird 2>&1); then
-        printf 'applied=%s\nwhen=%s\nok=1\nversion=%s\n%s\n' "$want" "$(date -u +%FT%TZ)" "$version" "$out" > $ST.tmp
-      else
-        printf 'applied=%s\nwhen=%s\nok=0\nversion=%s\n%s\n' "$want" "$(date -u +%FT%TZ)" "$version" "$out" > $ST.tmp
+      if [ -n "$relay" ]; then
+        if out=$(runuser -u tb -- mailhub-relay-apply $RELAY /home/tb/.thunderbird 2>&1); then
+          printf 'applied=%s\nwhen=%s\nok=1\nversion=%s\n%s\n' "$want" "$(date -u +%FT%TZ)" "$version" "$out" > $ST.tmp
+        else
+          printf 'applied=%s\nwhen=%s\nok=0\nversion=%s\n%s\n' "$want" "$(date -u +%FT%TZ)" "$version" "$out" > $ST.tmp
+        fi
+        chown tb:tb $ST.tmp; chmod 644 $ST.tmp; mv $ST.tmp $ST
+        echo "mailhub-desktop: relay settings applied: $(tr '\n' ' ' < $ST)" >&2
       fi
-      chown tb:tb $ST.tmp; chmod 644 $ST.tmp; mv $ST.tmp $ST
-      echo "mailhub-desktop: relay settings applied: $(tr '\n' ' ' < $ST)" >&2
+      # after the relay: a profile it changed is still one the filters go into
+      out=$(tbf apply 2>&1) || true
+      [ -n "$out" ] && echo "mailhub-desktop: hub filters: $(echo "$out" | tr '\n' ';')" >&2
       rm -f $HOLD
     fi
     sleep 5

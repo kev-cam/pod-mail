@@ -3,6 +3,7 @@
 # conditions) on the hub, on each user's new mail.
 #
 #   mailhub-rules serve              watch every user's INBOX (the store runs this)
+#   mailhub-rules export             write the filters for the desktop's Thunderbird once (serve does it)
 #   mailhub-rules check FILE         what a msgFilterRules.dat holds, and what cannot run here
 #   mailhub-rules test USER [MAILBOX] [--limit N] [--all]
 #                                    which filter each message would hit; nothing is changed
@@ -38,6 +39,7 @@ import email
 import email.header
 import email.policy
 import email.utils
+import hashlib
 import html
 import json
 import os
@@ -506,6 +508,9 @@ def folder_of(uri):
         return None
     u = urllib.parse.urlsplit(uri)
     path = urllib.parse.unquote(u.path.lstrip("/")) if u.scheme else uri
+    head, sep, rest = path.partition("/")
+    if head.upper() == "INBOX":                # Thunderbird's local folders call it Inbox
+        path = "INBOX" + sep + rest
     return path or None
 
 
@@ -1072,6 +1077,93 @@ def agent_results():
         os.unlink(os.path.join(rdir, n))
 
 
+# ------------------------------------------- the filters in the desktop's Thunderbird
+# The desktop's Thunderbird shows each user's filters in its own account,
+# "Hub filters: USER" (a local account that never gets mail, so Thunderbird
+# never runs them itself), for its Message Filters editor. For it this keeps,
+# in the spool, filters/USER.dat (the user's filters, their folders pointed at
+# that account) and filters/USER.json (the account's name and folders: the
+# user's mailboxes here); the desktop (mailhub-tbfilters) puts them in its
+# profile, and the admin service copies back what is changed there. Users
+# whose filters follow another of the desktop's accounts are left out: that
+# account is where they are edited.
+
+EMPTY_FILTERS = 'version="9"\nlogging="no"\n'
+URI_VALUE = re.compile(r'^actionValue="((?:imap|imaps|mailbox|owl|ews)://[^"]*)"\s*$')
+_folder_cache = {}
+
+
+def tb_host(user):
+    return f"hub-{user}"
+
+
+def tb_folder_uri(user, folder):
+    parts = [p for p in folder.split("/") if p]
+    if parts and parts[0].upper() == "INBOX":
+        parts[0] = "Inbox"
+    return f"mailbox://nobody@{tb_host(user)}/" + "/".join(
+        urllib.parse.quote(p, safe="~!$&'()*+,;=:@[]") for p in parts)
+
+
+def for_desktop(user, text):
+    """The user's filter file with its folders in the "Hub filters" account; (text, folders named)."""
+    out, named = [], []
+    for line in text.splitlines():
+        m = URI_VALUE.match(line)
+        if m:
+            folder = folder_of(m.group(1))
+            if folder:
+                named.append(folder)
+                line = f'actionValue="{tb_folder_uri(user, folder)}"'
+        out.append(line)
+    return "\n".join(out) + "\n", named
+
+
+def rules_followed_elsewhere():
+    """The users whose filters follow one of the desktop's own accounts (admin UI: Rules, Follow)."""
+    try:
+        import tomllib
+        with open(os.path.join(RULES_DIR, "sources.toml"), "rb") as f:
+            src = tomllib.load(f).get("source", {})
+    except (OSError, ValueError):
+        return set()
+    return {u for u, v in src.items() if isinstance(v, dict) and v.get("kind") == "desktop"}
+
+
+def export_filters(refresh_folders=False):
+    """Keep the spool's filters/ in step with the users' filters (and, when asked, their mailboxes)."""
+    d = spool("filters")
+    os.makedirs(d, mode=0o777, exist_ok=True)
+    want = [u for u in users() if u not in rules_followed_elsewhere()]
+    for user in want:
+        try:
+            with open(os.path.join(RULES_DIR, f"{user}.dat"), encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except FileNotFoundError:
+            text = EMPTY_FILTERS
+        data, named = for_desktop(user, text)
+        if refresh_folders or user not in _folder_cache:
+            # only a mailbox already there is listed: listing would make one
+            _folder_cache[user] = (mailbox_names(user)
+                                   if os.path.isdir(os.path.join(MAIL_ROOT, user)) else [])
+        folders = sorted(set(_folder_cache[user]) | set(named) | {"INBOX"},
+                         key=lambda f: (f.upper() != "INBOX", f.lower()))
+        meta = {"user": user, "host": tb_host(user), "name": f"Hub filters: {user}",
+                "folders": [f if f.upper() != "INBOX" else "Inbox" for f in folders],
+                "sha": hashlib.sha256(data.encode()).hexdigest()}
+        if read_json(os.path.join(d, f"{user}.json")) != meta:
+            tmp = os.path.join(d, f"{user}.dat.tmp")
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(data)
+            os.chmod(tmp, 0o666)
+            os.replace(tmp, os.path.join(d, f"{user}.dat"))
+            write_json(os.path.join(d, f"{user}.json"), meta)
+    for n in os.listdir(d):
+        base, ext = os.path.splitext(n)
+        if ext in (".json", ".dat") and base not in want:
+            os.unlink(os.path.join(d, n))
+
+
 class Rules:
     """A user's filters, read again when the file changes."""
 
@@ -1196,6 +1288,10 @@ def serve():
             agent_results()
         except Exception as e:
             log(f"agent results: {e!r}")
+        try:
+            export_filters(refresh_folders=full)
+        except Exception as e:
+            log(f"filters for the desktop: {e!r}")
         if full:
             last_full = time.time()
         time.sleep(POLL)
@@ -1255,6 +1351,7 @@ def main():
     ap = argparse.ArgumentParser(prog="mailhub-rules")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("serve")
+    sub.add_parser("export", help="write the spool's filters/ for the desktop's Thunderbird once")
     c = sub.add_parser("check")
     c.add_argument("file")
     for name in ("test", "apply"):
@@ -1267,6 +1364,8 @@ def main():
     a = ap.parse_args()
     if a.cmd == "serve":
         serve()
+    elif a.cmd == "export":
+        export_filters(refresh_folders=True)
     elif a.cmd == "check":
         sys.exit(cmd_check(a.file))
     else:

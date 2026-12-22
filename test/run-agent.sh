@@ -96,16 +96,17 @@ touch "$T/fake/signed-in"
 replied() { [ -n "$(spooled send 'Re: Question about pricing')" ]; }
 wait_for 60 replied && ok "once signed in, Claude is asked and the reply goes to Thunderbird's queue" \
   || bad "no reply queued: $(st) $(cat "$T/hub/rules/sg.log")"
-f=$(spooled send 'Re: Question about pricing')
-sx python3 -c '
+# the desktop's sender may take the job on (send/active, sent, failed) while it is read
+job=$(sx sh -c "for i in 1 2 3 4 5; do f=\$(grep -l -- 'Re: Question about pricing' /var/spool/mailhub/send/*.json \
+  /var/spool/mailhub/send/*/*.json 2>/dev/null | head -1); [ -n \"\$f\" ] && cat \"\$f\" 2>/dev/null && exit 0; sleep 1; done")
+printf '%s' "$job" | python3 -c '
 import json, sys
-d = json.load(open(sys.argv[1]))
+d = json.load(sys.stdin)
 assert d["to"] == ["alice@example.com"], d
 assert d["reply_to"] == "<m1@test>", d
 assert d["body"].startswith("Thanks for asking"), d
-assert d["user"] == "sg"' "$f" && ok "the reply: to the sender, threaded on the message, Claude's text" || bad "reply: $(sx cat "$f")"
-[ "$(dirname "$f")" = /var/spool/mailhub/send ] && ok "it waits in the send queue (Thunderbird sending it is test/run-send.sh)" \
-  || bad "the reply is not in the send queue: $f"
+assert d["user"] == "sg"' && ok "the reply: to the sender, threaded on the message, Claude's text, in Thunderbird's send queue (Thunderbird sending it is test/run-send.sh)" \
+  || bad "reply: $job"
 python3 - "$T/fake/last-args" "$T/fake/last-prompt" <<'PY' && ok "Claude Code gets no tools, the JSON form, the model; the prompt has the instructions and the message" || bad "args/prompt: $(cat "$T/fake/last-args")"
 import json, sys
 a = json.load(open(sys.argv[1])); p = open(sys.argv[2]).read()

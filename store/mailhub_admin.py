@@ -928,6 +928,50 @@ def sync_rules(site):
             continue
         if site.write_rules(user, data):
             log.info("rules: %s's filters copied from the desktop's %s", user, found[0])
+    sync_hub_filters(site)
+
+
+HUB_FILTERS_KIND = "thunderbird"
+
+
+def hub_filter_accounts():
+    """The desktop's "Hub filters: USER" accounts (mailhub-tbfilters): [{user, path, populated}]."""
+    try:
+        with open(os.path.join(DESKTOP_HOME, ".mailhub-tbfilters.json"), encoding="utf-8") as f:
+            st = json.load(f)
+    except (OSError, ValueError):
+        return []
+    root = os.path.realpath(os.path.join(DESKTOP_HOME, ".thunderbird"))
+    out = []
+    for e in (st.get("accounts") or {}).values() if isinstance(st, dict) else []:
+        if not isinstance(e, dict) or not isinstance(e.get("file"), str):
+            continue
+        path = os.path.realpath(os.path.join(root, e["file"]))
+        if path.startswith(root + os.sep) and os.path.basename(path) == "msgFilterRules.dat":
+            out.append({"user": e.get("user"), "path": path, "populated": e.get("populated")})
+    return out
+
+
+def sync_hub_filters(site):
+    """Copy here the filters changed in the desktop's Message Filters editor
+    (the "Hub filters: USER" accounts), unless the user follows another account."""
+    srcs, users = site.rules_sources(), set(site.users())
+    for e in hub_filter_accounts():
+        user = e["user"]
+        if user not in users or srcs.get(user, {}).get("kind") == "desktop":
+            continue
+        try:
+            with open(e["path"], "rb") as f:
+                data = f.read()
+        except OSError:
+            continue
+        if hashlib.sha256(data).hexdigest() == e["populated"]:
+            continue                        # as the hub put it there
+        if site.write_rules(user, data):
+            if srcs.get(user, {}).get("kind") != HUB_FILTERS_KIND:
+                site.save_rules_source(user, {"kind": HUB_FILTERS_KIND,
+                                              "name": f"Hub filters: {user}"})
+            log.info("rules: %s's filters copied from the desktop's Hub filters: %s", user, user)
 
 
 def rules_sync_loop(site):
@@ -1736,8 +1780,14 @@ Thunderbird receiving it. Thunderbird must be running in the desktop for mail to
                 where = f"followed from the desktop's Thunderbird: {esc(lab)}"
             elif src.get("kind") == "upload":
                 where = f"uploaded ({esc(src.get('name', 'msgFilterRules.dat'))}, {esc(src.get('when', ''))})"
+            elif src.get("kind") == HUB_FILTERS_KIND:
+                where = f"edited in the desktop's Thunderbird (account <b>Hub filters: {esc(user)}</b>)"
             else:
                 where = "none"
+            if src.get("kind") != "desktop":
+                where += (f"<br><span class=muted>In the desktop's Thunderbird: Tools → Message Filters, "
+                          f"filters for <b>Hub filters: {esc(user)}</b>; what is saved there is used here "
+                          f"within seconds.</span>")
             report = ""
             if os.path.exists(path) and R:
                 try:
@@ -1778,8 +1828,12 @@ Thunderbird receiving it. Thunderbird must be running in the desktop for mail to
 Thunderbird runs them: in order, those for incoming mail; Move to folder ends a message's filtering, as does
 Stop execution. FiltaQuilla's conditions work (regular expressions on the subject, headers, body and
 attachment names). Folders named in the filters are the folders of the same name here, made if missing.</p>
-<p class=muted>Edit the filters in Thunderbird (Tools → Message Filters), in the desktop or elsewhere. <b>Follow</b>
-keeps a user's filters in step with an account in the desktop's Thunderbird (checked every few seconds);
+<p class=muted>Edit the filters in the desktop's Thunderbird (Tools → Message Filters): each user has an account
+there, <b>Hub filters: USER</b>, holding the user's filters (it never gets mail, so Thunderbird does not run them
+itself; its folders are the user's folders here). Changes saved there are used here within seconds; a file uploaded
+here shows there after Thunderbird is started again, which happens by itself. FiltaQuilla is installed there, and
+the tags <b>Agent</b> and <b>Agent draft</b> are in its tag list. <b>Follow</b> instead
+keeps a user's filters in step with another account in the desktop's Thunderbird (checked every few seconds);
 <b>Upload</b> takes a copy of a <code>msgFilterRules.dat</code> from any Thunderbird (it is in the account's folder
 in the profile, e.g. <code>ImapMail/mail.example.com/</code>). Filters already there run on new mail only.
 Thunderbird's own Reply and Forward actions are not run here; a filter that tags a message <b>Agent</b> hands it

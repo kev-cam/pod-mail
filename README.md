@@ -46,9 +46,19 @@ with the front door in step 3.
 store as `mailhub-rules serve`). Filters are edited where they always were,
 in Thunderbird's filter editor (with FiltaQuilla's conditions if wanted),
 and the hub runs them itself, so they apply to every message a user gets
-whatever its path. Admin UI, **Rules**: per user, *Follow* an account of the
-desktop's Thunderbird (its `msgFilterRules.dat` is copied in whenever it
-changes) or *Upload* one from any Thunderbird. The engine watches each
+whatever its path. In the desktop's Thunderbird each hub user has an
+account **Hub filters: USER** (a local account that never gets mail, so
+Thunderbird never runs these filters itself; its folders are the user's
+folders on the hub), whose Message Filters editor holds the user's filters:
+what is saved there is copied to the hub within seconds (by the admin
+service), and a change made on the hub is brought in by stopping
+Thunderbird, which starts again by itself (`desktop/tbfilters.py`, from the
+spool's `filters/`, which the store keeps). FiltaQuilla (GPLv3) is installed
+there with the conditions and actions the hub runs turned on, and the
+agent's tags **Agent** and **Agent draft** are in the tag list. Admin UI,
+**Rules**: per user, *Follow* another account of the desktop's Thunderbird
+instead (its `msgFilterRules.dat` is copied in whenever it changes; that
+user gets no Hub filters account) or *Upload* one from any Thunderbird. The engine watches each
 user's INBOX (its Maildir directories, and every minute anyway) and runs
 the filters for incoming mail on each message that is new since it last
 looked, as Thunderbird does: in order; actions in a filter's order, Move
@@ -384,6 +394,15 @@ added to `admin.toml` with the rest of the file kept), short passwords
 refused, signed in at once, the mail login working, the key gone and the
 link dead after use (a used key cannot reset the password), no password in
 the log, and no key made when an admin exists.
+
+    bash test/run-tbfilters.sh    # the filters in the desktop's Thunderbird editor
+
+Without containers: the store's copy for the desktop (folders pointed at
+the Hub filters account, the user's mailboxes listed, none made), the
+desktop's account (added, folders made, filters put in, nothing done when
+unchanged, an edit there left alone, a change on the hub brought in with the
+old copy kept, a user gone taken away, the relay's profile editor leaving it
+be), and the admin service copying an edit back, once.
 
     bash test/run-rules.sh        # Thunderbird filters on the hub
 

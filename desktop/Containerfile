@@ -25,6 +25,12 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/* \
  && curl -fsSL https://claude.ai/install.sh | bash \
  && cp "$(readlink -f /root/.local/bin/claude)" /claude && /claude --version
+# FiltaQuilla (GPLv3, addons.thunderbird.net), so that the desktop's Message
+# Filters editor shows the FiltaQuilla conditions and actions the hub runs.
+ARG FILTAQUILLA_URL=https://addons.thunderbird.net/thunderbird/downloads/file/1057284/filtaquilla-6.3.4-tb.xpi
+ARG FILTAQUILLA_SHA256=7534655eb4ccfceb511037a1146df7999a6d9293a05fbaae20eecc6285f093c5
+RUN curl -fsSL -o /filtaquilla.xpi "$FILTAQUILLA_URL" \
+ && echo "$FILTAQUILLA_SHA256  /filtaquilla.xpi" | sha256sum -c -
 
 FROM docker.io/library/debian:trixie-slim
 # Debian 13 has no xpra package: it comes from xpra.org's own repository.
@@ -52,17 +58,19 @@ COPY admin-ui.sh /usr/local/bin/mailhub-admin-ui
 COPY relay-apply.py /usr/local/bin/mailhub-relay-apply
 COPY tbwatch.py /usr/local/bin/mailhub-tbwatch
 COPY tbsend.py /usr/local/bin/mailhub-tbsend
+COPY tbfilters.py /usr/local/bin/mailhub-tbfilters
 COPY agent.py /usr/local/bin/mailhub-agent
 COPY claude-login.sh /usr/local/bin/mailhub-claude-login
 COPY --from=claude /claude /usr/local/bin/claude
 COPY --from=build /src/libmailhub-tbwatch.so /usr/local/lib/mailhub/libmailhub-tbwatch.so
-COPY --from=build /src/mailhub-send.xpi /usr/local/lib/mailhub/mailhub-send.xpi
+COPY --from=build /src/mailhub-send.xpi /usr/local/lib/mailhub/addons/mailhub-send@pod-mail.xpi
+COPY --from=claude /filtaquilla.xpi /usr/local/lib/mailhub/addons/filtaquilla@mesquilla.com.xpi
 COPY mailhub-admin.desktop /usr/share/applications/mailhub-admin.desktop
 COPY mailhub-claude.desktop /usr/share/applications/mailhub-claude.desktop
 RUN chmod 755 /usr/local/sbin/mailhub-authorized-keys /usr/local/bin/mailhub-desktop /usr/local/bin/mailhub-thunderbird /usr/local/bin/mailhub-admin-ui \
-      /usr/local/bin/mailhub-relay-apply /usr/local/bin/mailhub-tbwatch /usr/local/bin/mailhub-tbsend \
+      /usr/local/bin/mailhub-relay-apply /usr/local/bin/mailhub-tbwatch /usr/local/bin/mailhub-tbsend /usr/local/bin/mailhub-tbfilters \
       /usr/local/bin/mailhub-agent /usr/local/bin/mailhub-claude-login /usr/local/bin/claude \
- && chmod 644 /usr/local/lib/mailhub/libmailhub-tbwatch.so /usr/local/lib/mailhub/mailhub-send.xpi \
+ && chmod 644 /usr/local/lib/mailhub/libmailhub-tbwatch.so /usr/local/lib/mailhub/addons/*.xpi \
  && chmod 644 /etc/ssh/sshd_config /etc/xpra/conf.d/99-mailhub.conf /etc/xdg/mimeapps.list \
       /usr/share/applications/mailhub-admin.desktop /usr/share/applications/mailhub-claude.desktop
 EXPOSE 22
