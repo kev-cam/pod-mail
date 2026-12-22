@@ -324,6 +324,32 @@ s, _, d = upload(pj, "wrong")
 ok(s == 403, "an upload without the CSRF token is refused")
 os.unlink(os.path.join(T, "hub", "accounts.d", "lan.toml"))
 
+# --- the Thunderbird relay
+s, _, d = w.req("GET", "/accounts")
+ok('href="/relay"' in d, "the Accounts page links to the relay")
+s, _, d = w.req("GET", "/relay")
+ok(s == 200 and "me.test@gmail.com @ imap.gmail.com" in d and "<select name=d1>" in d
+   and "value='abc.default/server2'" in d, "the relay page lists the desktop's Thunderbird accounts")
+s, _, d = w.post("/relay/save", {"n": "4", "s1": "abc.default/server2", "d1": "sim", "s0": "abc.default/server1", "d0": ""})
+rp = os.path.join(T, "hub", "relay", "relay.toml")
+rt = open(rp).read() if os.path.exists(rp) else ""
+ok("Saved." in d and 'server = "server2"' in rt and 'deliver = "sim"' in rt and "server1" not in rt,
+   "saving writes relay.toml with the relayed account only")
+ok("<option value='sim' selected>" in d and "Waiting for the desktop" in d, "the page shows the choice, waiting for the desktop")
+import hashlib
+want = hashlib.sha256(open(rp, "rb").read()).hexdigest()[:16]
+with open(os.path.join(T, "dhome", ".mailhub-relay-status"), "w") as fh:
+    fh.write(f"applied={want}\nwhen=2026-12-21T12:00:00Z\nok=1\nabc.default: me.test@gmail.com -> sim (server6)\n")
+os.chmod(os.path.join(T, "dhome", ".mailhub-relay-status"), 0o644)
+s, _, d = w.req("GET", "/relay")
+ok("Applied in the desktop at 2026-12-21T12:00:00Z" in d and "-&gt; sim (server6)" in d, "the desktop's result is shown")
+s, _, d = w.post("/relay/save", {"n": "4", "s1": "abc.default/server9", "d1": "sim"})
+ok("not known" in d and 'server = "server2"' in open(rp).read(), "an unknown account is refused")
+s, _, d = w.post("/relay/save", {"n": "4", "s1": "abc.default/server2", "d1": "nobody"})
+ok("not known" in d, "an unknown user is refused")
+s, _, d = w.post("/relay/save", {"n": "4"})
+ok("Nothing is relayed." in d and "[[relay]]" not in open(rp).read(), "all off: nothing relayed")
+
 s, _, _ = w.post("/logout", {})
 s, loc, _ = w.req("GET", "/users")
 ok(loc == "/login", "signed out")

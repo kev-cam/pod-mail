@@ -90,6 +90,7 @@ fi
 [ -f "$SITE/users" ] || touch "$SITE/users"
 mkdir -p "$SITE/accounts.d"
 mkdir -p -m 700 "$SITE/setup"; rm -f "$SITE/.setup-token"   # (older installs kept the key there)
+mkdir -p "$SITE/relay"; chmod 755 "$SITE/relay"   # the Thunderbird relay settings (admin UI)
 [ -f "$SITE/admin.toml" ] || cat > "$SITE/admin.toml" <<'EOF'
 # Mail users who may sign in to the admin web interface, with their mail
 # password. The first one is set up in the browser, with the link
@@ -259,6 +260,7 @@ ContainerName=$N-desktop
 Network=$N.network
 Volume=$SITE/desktop-keys:/etc/mailhub-ssh:ro,z
 Volume=$SITE/setup:/etc/mailhub-setup:ro,z
+Volume=$SITE/relay:/etc/mailhub-relay:ro,z
 Volume=$N-desktop-home.volume:/home/tb
 Volume=$N-desktop-hostkeys.volume:/etc/ssh/keys
 PublishPort=$DESKTOP:22

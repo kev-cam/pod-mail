@@ -47,7 +47,9 @@ echo "== start"
 podman network create $NET >/dev/null
 podman run -d --name $P-store --network $NET -v "$T/hub:/etc/mailhub:z" localhost/mailhub-store:dev >/dev/null
 mkdir -p -m 700 "$T/setup"; echo testkey123 > "$T/setup/token"; chmod 600 "$T/setup/token"
+mkdir -p -m 755 "$T/relay"
 podman run -d --name $P-desktop --network $NET -v "$KD:/etc/mailhub-ssh:ro,z" -v "$T/setup:/etc/mailhub-setup:ro,z" \
+  -v "$T/relay:/etc/mailhub-relay:ro,z" \
   -v $P-home:/home/tb -v $P-hostkeys:/etc/ssh/keys -p 127.0.0.1:12222:22 localhost/mailhub-desktop:dev >/dev/null
 
 SSHO=(-p 12222 -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=10)
@@ -106,6 +108,25 @@ podman rm -f -t 2 $P-client >/dev/null 2>&1
 as key tb 'pkill -x thunderbird || pkill -f /usr/lib/thunderbird/thunderbird' >/dev/null 2>&1
 sleep 3
 wait_for 30 tb_running && ok "Thunderbird starts again after it is closed" || bad "Thunderbird restart"
+
+# The Thunderbird relay: relay.toml (from the admin UI) is applied to the profile, Thunderbird restarted
+as key tb 'mkdir -p ~/.thunderbird/relaytest.default/ImapMail/imap.gmail.com && cat > ~/.thunderbird/relaytest.default/prefs.js' <<'PREFS' 2>/dev/null
+user_pref("mail.accountmanager.accounts", "account1");
+user_pref("mail.account.account1.server", "server1");
+user_pref("mail.server.server1.type", "imap");
+user_pref("mail.server.server1.hostname", "imap.gmail.com");
+user_pref("mail.server.server1.userName", "me@gmail.com");
+user_pref("mail.server.server1.directory-rel", "[ProfD]ImapMail/imap.gmail.com");
+PREFS
+printf '[[relay]]\nprofile = "relaytest.default"\nserver = "server1"\nlabel = "me"\ndeliver = "sim"\n' > "$T/relay/relay.toml"
+want=$(sha256sum < "$T/relay/relay.toml" | cut -c1-16)
+applied() { as key tb "grep -qx 'applied=$want' ~/.mailhub-relay-status"; }
+wait_for 60 applied && ok "relay.toml is applied in the desktop" || bad "relay not applied: $(as key tb 'cat ~/.mailhub-relay-status' 2>&1)"
+as key tb 'grep -qx ok=1 ~/.mailhub-relay-status && grep -q "imap://sim@store/INBOX" ~/.thunderbird/relaytest.default/ImapMail/imap.gmail.com/msgFilterRules.dat && grep -q "\"store\"" ~/.thunderbird/relaytest.default/prefs.js' 2>/dev/null \
+  && ok "the copy filter and the hub account are in the profile" || bad "relay result: $(as key tb 'cat ~/.mailhub-relay-status' 2>&1)"
+wait_for 40 tb_running && as key tb '! test -e /run/user/1000/mailhub-tb-hold' 2>/dev/null \
+  && ok "Thunderbird runs again afterwards" || bad "Thunderbird not back after the relay was applied"
+as key tb 'rm -rf ~/.thunderbird/relaytest.default' 2>/dev/null
 
 fp() { ssh-keyscan -p 12222 -t ed25519 127.0.0.1 2>/dev/null | ssh-keygen -lf - | awk '{print $2}'; }
 before=$(fp)

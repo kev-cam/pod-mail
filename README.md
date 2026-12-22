@@ -144,6 +144,19 @@ directory read-write and a secrets volume that the fetcher mounts read-only.
   passwords; **Add…** fills in the new-account form, and the password is
   entered there. POP3 accounts are listed but not imported (the fetcher
   speaks IMAP); OAuth accounts (Gmail) come in with OAuth2.
+- **Accounts → Thunderbird relay** gets mail in without any setup at the
+  provider: the desktop's Thunderbird, already signed in to its accounts
+  (Gmail's OAuth2 included, with Mozilla's own client), copies every new
+  Inbox message into the hub user chosen per account. The admin UI writes
+  `SITE/relay/relay.toml`; the desktop (mounted read-only at
+  `/etc/mailhub-relay`) sees it change, stops Thunderbird, and
+  `mailhub-relay-apply` adds a *Mail hub* IMAP account for the user
+  (server `store`, port 143) and a `mailhub relay` message filter (Copy to
+  folder) on each relayed account, turns off offline copies on both, and
+  Thunderbird starts again; the result (`~tb/.mailhub-relay-status`) shows
+  on the page. Thunderbird asks for the hub user's password the first
+  time it copies; settings only, its saved passwords are never touched.
+  Mail already in the Inbox is not copied (Copy To in Thunderbird does it).
 - Authentication is as in Thunderbird: **Normal password** or **OAuth2**
   (Google; new Gmail accounts default to it). With OAuth2, **Save** opens
   Google's sign-in page and coming back tests the IMAP sign-in at once;

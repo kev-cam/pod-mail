@@ -68,6 +68,7 @@ log = logging.getLogger("mailhub-admin")
 SITE = os.environ.get("MAILHUB_SITE", "/etc/mailhub")
 SECRETS = os.environ.get("MAILHUB_SECRETS", "/var/lib/mailhub/secrets")
 # the desktop's home (read-only), for importing Thunderbird's account settings
+RELAY_HUB_HOST = "store"            # the hub's IMAP as the desktop sees it
 DESKTOP_HOME = os.environ.get("MAILHUB_DESKTOP_HOME", "/var/lib/mailhub/desktop-home")
 MAX_UPLOAD = 4 * 1024 * 1024
 # Google sign-in (OAuth 2.0 for installed apps, loopback redirect, PKCE).
@@ -258,6 +259,27 @@ class Site:
                 os.chmod(self.secrets, 0o700)
                 self.write_atomic(self.secret_path(GOOGLE_SECRET_NAME), secret, mode=0o400, uid=FETCHER_UID)
             self.write_atomic(path, text)
+
+    # --- the Thunderbird relay (applied by the desktop: mailhub-relay-apply)
+    def relay_path(self):
+        return os.path.join(self.root, "relay", "relay.toml")
+
+    def relays(self):
+        try:
+            with open(self.relay_path(), "rb") as f:
+                return [r for r in tomllib.load(f).get("relay", []) if isinstance(r, dict)]
+        except (FileNotFoundError, tomllib.TOMLDecodeError):
+            return []
+
+    def save_relays(self, relays):
+        text = ("# The desktop's Thunderbird copies new mail from these accounts into the hub\n"
+                "# (written by mailhub-admin: Accounts, Thunderbird relay)\n")
+        for r in relays:
+            text += ("\n[[relay]]\n" + "".join(f"{k} = {toml_value(r[k])}\n"
+                                                for k in ("profile", "server", "label", "deliver")))
+        os.makedirs(os.path.dirname(self.relay_path()), exist_ok=True)
+        with self.lock():
+            self.write_atomic(self.relay_path(), text)
 
     def remove_google(self):
         with self.lock():
@@ -922,6 +944,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.google_callback(sess)
         if path == "/keys":
             return self.keys_page(sess)
+        if path == "/relay":
+            return self.relay_page(sess, self.msg_from_query())
         self.send(404, "not found", "text/plain")
 
     def do_POST(self):
@@ -959,6 +983,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                   "/accounts/import": lambda: self.import_page(sess, f),
                   "/accounts/google/save": lambda: self.google_save(f),
                   "/accounts/google/remove": lambda: self.google_remove(f),
+                  "/relay/save": lambda: self.relay_save(f, sess),
                   "/keys/add": lambda: self.key_add(f),
                   "/keys/delete": lambda: self.key_delete(f)}
         if path not in routes:
@@ -1200,7 +1225,7 @@ a mail user (a mail login, never a system account), and signs in here with this 
 <table><tr><th>Account</th><th>Login</th><th>Folders</th><th>Delivers to</th><th>Fetching</th><th></th></tr>
 {rows or '<tr><td colspan=6>No accounts yet.</td></tr>'}</table>
 <p class=muted>The fetcher picks up a change within a few seconds. <a href="/accounts/edit">Add an account</a>
-· <a href="/accounts/import">Import from Thunderbird</a>{' · <a href="/accounts/google">Google sign-in</a>'
+· <a href="/accounts/import">Import from Thunderbird</a> · <a href="/relay">Thunderbird relay</a>{' · <a href="/accounts/google">Google sign-in</a>'
                                                             if self.app.site.google_cfg() else ''}</p>"""
         self.page("Accounts", body, sess, "/accounts", self.msg_from_query())
 
@@ -1340,6 +1365,99 @@ from a browser on the hub's machine (http://127.0.0.1:{esc(port)}/) or in the de
             return "ok", f"{a['username']} reached {a['host']}. Folders: " + ", ".join(folders[:40])
         except Exception as e:
             return "err", f"Sign-in failed: {e}"
+
+    # --- the Thunderbird relay
+    def relay_servers(self):
+        """[(profile, server dict)] the desktop's Thunderbird can relay (not the hub's own accounts)."""
+        out = []
+        for label, pj in self.desktop_profiles():
+            try:
+                with open(pj, encoding="utf-8", errors="replace") as fh:
+                    servers = parse_tb_prefs(fh.read())
+            except OSError as e:
+                log.info("cannot read %s: %s", pj, e)
+                continue
+            out += [(label, sv) for sv in servers if sv["host"] != RELAY_HUB_HOST]
+        return out
+
+    @staticmethod
+    def relay_status():
+        try:
+            with open(os.path.join(DESKTOP_HOME, ".mailhub-relay-status"), encoding="utf-8") as f:
+                lines = f.read().splitlines()
+        except OSError:
+            return None
+        st = dict(ln.split("=", 1) for ln in lines[:3] if "=" in ln)
+        st["report"] = lines[3:]
+        return st
+
+    def relay_page(self, sess, msg=None):
+        site = self.app.site
+        current = {(r.get("profile"), r.get("server")): r.get("deliver") for r in site.relays()}
+        users = site.users()
+        rows = ""
+        servers = self.relay_servers()
+        for i, (profile, sv) in enumerate(servers):
+            cur = current.get((profile, sv["key"]), "")
+            opts = "<option value=''>off</option>" + "".join(
+                f"<option value='{esc(u)}'{' selected' if u == cur else ''}>{esc(u)}</option>" for u in users)
+            rows += (f"<tr><td><b>{esc(sv['label'] or sv['email'] or sv['host'])}</b></td>"
+                     f"<td>{esc(sv['username'])} @ {esc(sv['host'])}</td>"
+                     f"<td><input type=hidden name=s{i} value='{esc(profile)}/{esc(sv['key'])}'>"
+                     f"<select name=d{i}>{opts}</select></td></tr>")
+        st = self.relay_status()
+        want = hashlib.sha256(open(site.relay_path(), "rb").read()).hexdigest()[:16] \
+            if os.path.exists(site.relay_path()) else None
+        if want is None:
+            status = ""
+        elif st and st.get("applied") == want:
+            status = (f'<p class="{"ok" if st.get("ok") == "1" else "err"}">Applied in the desktop at '
+                      f'{esc(st.get("when", "?"))}.</p>' +
+                      ("<pre>" + esc("\n".join(st["report"])) + "</pre>" if st["report"] else ""))
+        else:
+            status = "<p class=muted>Waiting for the desktop to apply it (a few seconds; Thunderbird restarts).</p>"
+        table = (f"<table><tr><th>Thunderbird account</th><th>Login</th><th>New mail to</th></tr>{rows}</table>"
+                 if rows else "<p class=muted>No mail accounts in the desktop's Thunderbird yet.</p>")
+        body = f"""<h1>Thunderbird relay</h1>
+<p>The desktop's Thunderbird is already signed in to these accounts. Choose a hub user for one and every new
+message arriving in its Inbox is copied into that user's Inbox here, by a Thunderbird message filter.
+Nothing is set up at the provider, and Thunderbird keeps no copies (the provider and the hub hold the mail).</p>
+<form method=post action="/relay/save"><fieldset><input type=hidden name=csrf value="{esc(sess['csrf'])}">
+<input type=hidden name=n value={len(servers)}>{table}
+<p><button>Save</button></p></fieldset></form>{status}
+<p class=muted>After saving, Thunderbird restarts in the desktop with a <i>Mail hub</i> account added. The
+first time it copies a message there it asks for that hub user's mail password: type it and tick
+<i>Use Password Manager</i>. Mail already in the Inbox is not copied; to copy it, select it in Thunderbird
+and use Copy To → Mail hub → Inbox.</p>"""
+        self.page("Thunderbird relay", body, sess, "/accounts", msg)
+
+    def relay_save(self, f, sess):
+        if sess.get("default_pw"):
+            return self.flash("/password", "err", "Change the default admin password before mail is relayed.")
+        site = self.app.site
+        known = {(p, sv["key"]): sv for p, sv in self.relay_servers()}
+        users = set(site.users())
+        relays = []
+        try:
+            n = int(f.get("n", "0"))
+        except ValueError:
+            n = 0
+        for i in range(min(n, 200)):
+            profile, _, key = f.get(f"s{i}", "").rpartition("/")
+            deliver = f.get(f"d{i}", "")
+            if not deliver:
+                continue
+            if (profile, key) not in known or deliver not in users:
+                return self.flash("/relay", "err", "that account or user is not known; reload the page")
+            sv = known[(profile, key)]
+            relays.append({"profile": profile, "server": key, "deliver": deliver,
+                           "label": sv["label"] or sv["email"] or sv["host"]})
+        try:
+            site.save_relays(relays)
+        except OSError as e:
+            return self.flash("/relay", "err", f"cannot save: {e}")
+        log.info("relay: %s", ", ".join(f"{r['label']} -> {r['deliver']}" for r in relays) or "off")
+        self.flash("/relay", "ok", "Saved." + ("" if relays else " Nothing is relayed."))
 
     def desktop_profiles(self):
         """[(label, prefs.js path)] for the Thunderbird profiles in the desktop."""
