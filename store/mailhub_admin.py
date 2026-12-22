@@ -771,8 +771,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "same-origin")
+        # form-action also covers where a form's answer redirects to, so the
+        # account page names Google's sign-in page (Save and sign in with Google).
+        targets = " ".join(["'self'"] + self.__dict__.pop("form_targets", []))
         self.send_header("Content-Security-Policy",
-                         "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; form-action 'self'; "
+                         f"default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; form-action {targets}; "
                          "frame-ancestors 'none'; base-uri 'none'")
         for k, v in headers:
             self.send_header(k, v)
@@ -1441,6 +1444,11 @@ each account is added with its own password here, which the fetcher keeps.</p>
 
         new = a is None
         steps, signed = self.signin_steps(v, None if new else name, (a or {}).get("auth", "password"))
+        gcfg = site.google_cfg()
+        if gcfg:
+            u = urllib.parse.urlsplit(gcfg["auth_uri"])
+            if u.scheme in ("https", "http") and re.fullmatch(r"[A-Za-z0-9.-]+(:\d+)?", u.netloc):
+                self.form_targets = [f"{u.scheme}://{u.netloc}"]
         name_field =(f"<input type=text name=name value='{esc(v.get('name', ''))}' required>"
                       f"<input type=hidden name=new value=1>" if new else
                       f"<b>{esc(name)}</b><input type=hidden name=name value='{esc(name)}'>")

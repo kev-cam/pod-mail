@@ -142,6 +142,8 @@ def req(method, path, form=None, host="127.0.0.1:10190"):
     sc = r.getheader("Set-Cookie") or ""
     if sc.startswith("mhadmin="):
         ck = sc.split(";")[0]
+    global CSP
+    CSP = r.getheader("Content-Security-Policy") or ""
     return r.status, r.getheader("Location") or "", d, sc
 def follow(s, loc, d):
     return req("GET", loc) if s == 303 and loc.startswith("/") else (s, loc, d, "")
@@ -176,6 +178,10 @@ s, loc, d, _ = follow(*req("POST", "/accounts/save", acct_form())[:3])
 a = open(os.path.join(T, "hub", "accounts.d", "gm.toml")).read()
 ok('auth = "google"' in a and "enabled = false" in a and "until you sign in with Google" in d,
    "saved with Google sign-in; fetching off until signed in")
+s, _, d, _ = req("GET", "/accounts/edit?name=gm")
+ok(f"form-action 'self' http://{P}-fake:8099;" in CSP, "the account page lets its form go on to Google's sign-in page")
+s, _, d, _ = req("GET", "/users")
+ok("form-action 'self';" in CSP, "other pages keep form-action 'self' only")
 s, _, d, _ = req("GET", "/accounts/edit?name=gm")
 ok("<b>not signed in yet</b>" in d and "nothing to test until step 2" in d and "<button name=action value=test>" not in d,
    "before sign-in: the steps say so and there is no Google Test button")
