@@ -687,7 +687,8 @@ def carry_out(user, mailbox, uid, p):
 
 SENDER_GAP = 86400
 PENDING_MAX = 86400
-NOREPLY = re.compile(r"^(no[-_.]?reply|do[-_.]?not[-_.]?reply|mailer-daemon|postmaster|bounces?|"
+# (also as a part: messages-noreply, info-noreply.x)
+NOREPLY = re.compile(r"^(.*[+._-])?(no[-_.]?reply|do[-_.]?not[-_.]?reply|mailer-daemon|postmaster|bounces?|"
                      r"notifications?|alerts?)([+._-].*)?$", re.I)
 RULE_FIELDS = {"from": "from", "to": "to or cc", "subject": "subject", "body": "body", "list-id": '"List-Id"'}
 RULE_OPS = ("contains", "is", "begins with", "ends with")
@@ -921,8 +922,40 @@ def new_job_id(user, uid):
     return f"{user}-{uid or 'x'}-{time.time_ns() // 1000}"
 
 
-def agent_step(user, mailbox, uid, msg, mode):
-    """The agent's part for a message the filters tagged Agent: a line for the log."""
+def agent_after_expanding(user, pend, res, mailbox, uid):
+    """Ask the agent about a message once it is expanded (res: what was found), or
+    about the message as it came when it could not be."""
+    try:
+        if res:
+            return agent_step(user, mailbox, uid, Message(fetch(user, mailbox, uid)), pend["agent"], site=res)
+        mailbox, uid = locate(user, pend["message_id"], pend.get("mailbox"))
+        if not uid:
+            return "agent: the message is gone"
+        return agent_step(user, mailbox, uid, Message(fetch(user, mailbox, uid)), pend["agent"])
+    except RuntimeError as e:
+        return f"agent: error: {e}"
+
+
+# Reasons not to answer that hold for site actions too
+HARD_NO = ("sent by the agent itself", "the hourly limit")
+
+
+def site_actions_of(res):
+    """What the agent may do on the site the message was expanded from: [{action, label, url}]."""
+    out, seen = [], set()
+    for sec in (res or {}).get("sections") or []:
+        url = sec.get("url", "")
+        for a in sec.get("actions") or []:
+            if isinstance(a, dict) and isinstance(a.get("action"), str) and url.startswith(("https://", "http://")) \
+                    and (a["action"], url) not in seen:
+                seen.add((a["action"], url))
+                out.append({"action": a["action"], "label": str(a.get("label", ""))[:80], "url": url})
+    return out[:10]
+
+
+def agent_step(user, mailbox, uid, msg, mode, site=None):
+    """The agent's part for a message the filters tagged Agent: a line for the log.
+    site: what the message was expanded from (the agent may then act on the site)."""
     cfg = agent_config(user)
     if not cfg:
         return "agent: not set up for this user (admin UI: Agent)"
@@ -955,13 +988,18 @@ def agent_step(user, mailbox, uid, msg, mode):
         save_agent_state(user, st)
         return f"agent rule {name!r}: {what}"
     why = why_not_answer(msg, cfg, st)
-    if why:
+    acts = site_actions_of(site)
+    if why and (not acts or why.startswith(HARD_NO)):
         return f"agent: not answered ({why})"
     job_id = new_job_id(user, uid)
     job = {"id": job_id, "user": user, "mode": mode, "model": cfg.get("model"),
            "instructions": cfg.get("instructions", ""), "created": now_iso(),
            "rules": [rule_summary(r) for r in rules], "folders": mailbox_names(user),
-           "reply_address": reply_address(msg)}
+           "reply_address": None if why else reply_address(msg)}
+    if acts:
+        job["site"] = {"name": site.get("site"), "label": site.get("label") or site.get("site"), "actions": acts}
+    if why:
+        job["no_email_reply"] = why
     os.makedirs(spool("agent", "queue"), exist_ok=True)
     eml = spool("agent", "queue", f"{job_id}.eml")
     with open(eml + ".tmp", "wb") as f:
@@ -971,12 +1009,17 @@ def agent_step(user, mailbox, uid, msg, mode):
     write_json(spool("agent", "queue", f"{job_id}.json"), job)
     st["pending"][job_id] = {"mailbox": mailbox, "uid": uid, "message_id": message_id, "mode": mode,
                              "when": time.time()}
+    if acts:
+        st["pending"][job_id].update(site=site.get("site"), site_actions=acts)
+    if why:
+        st["pending"][job_id]["no_email_reply"] = why
     # counted now, so a burst of mail cannot queue past the limits
-    to = reply_address(msg)
-    st["replied"][to.lower()] = time.time()
+    if not why:
+        st["replied"][reply_address(msg).lower()] = time.time()
     st["recent"].append(time.time())
     save_agent_state(user, st)
-    return "agent: asked Claude" + (" (the reply waits for approval)" if mode == "draft" else "")
+    return ("agent: asked Claude" + (f" (may act on {site.get('site')})" if acts else "")
+            + (" (it waits for approval)" if mode == "draft" else ""))
 
 
 def agent_result(user, res, st):
@@ -1001,7 +1044,10 @@ def agent_result(user, res, st):
     out = []
     action = d.get("action")
     body = str(d.get("reply") or "").strip()
-    if action in ("reply", "draft") and body and len(body) <= 20000:
+    if pend.get("no_email_reply"):
+        if action in ("reply", "draft") and body:
+            out.append(f"no email reply ({pend['no_email_reply']})")
+    elif action in ("reply", "draft") and body and len(body) <= 20000:
         cfg = agent_config(user) or {"addresses": [], "hourly_limit": 20}
         # the limits were counted when the job was queued
         to = reply_address(msg)
@@ -1017,6 +1063,9 @@ def agent_result(user, res, st):
         out.append("no usable reply text")
     else:
         out.append("no reply")
+    if d.get("site_actions"):
+        out += queue_site_actions(user, msg, pend, d["site_actions"],
+                                  "send" if mode == "send" and action != "draft" else "draft", reason, job_id)
     tags = [t for t in (d.get("tags") or []) if isinstance(t, str) and TAG_OK.match(t)][:5]
     tags = [t for t in tags if t.lower() not in AGENT_TAGS]
     if tags:
@@ -1037,6 +1086,67 @@ def agent_result(user, res, st):
         except ValueError as e:
             out.append(f"rule not added ({e})")
     return f"agent: {subj!r}: " + "; ".join(out) + (f" — {reason}" if reason else "")
+
+
+SITE_TEXT_MAX = 3000
+MAX_SITE_ACTIONS = 3
+
+
+def queue_site_actions(user, msg, pend, wanted, mode, why, job_id):
+    """The agent's site actions: queued for the desktop (mode send) or held for
+    approval in the drafts; lines for the log."""
+    allowed = {(a["action"], a["url"]): a for a in pend.get("site_actions") or []}
+    out, n = [], 0
+    for w in wanted if isinstance(wanted, list) else []:
+        if not isinstance(w, dict):
+            continue
+        key = (str(w.get("action")), str(w.get("url")))
+        text = str(w.get("text") or "").strip()
+        if key not in allowed:
+            out.append(f"not done: {key[0]} on {key[1][:100]} was not one of those offered")
+            continue
+        if not text or len(text) > SITE_TEXT_MAX:
+            out.append(f"not done: {key[0]}: the text is empty or too long")
+            continue
+        if n >= MAX_SITE_ACTIONS:
+            out.append(f"not done: more than {MAX_SITE_ACTIONS} site actions")
+            break
+        n += 1
+        a = allowed[key]
+        rec = {"id": f"{job_id}-a{n}", "kind": "site", "user": user, "site": pend.get("site"),
+               "action": key[0], "label": a.get("label"), "url": key[1], "text": text, "reason": why,
+               "created": now_iso(), "created_t": time.time(),
+               "original": {"from": msg.header("From"), "subject": msg.subject, "date": msg.header("Date")}}
+        if mode == "send":
+            write_json(spool("act", "queue", f"{rec['id']}.json"), rec)
+            out.append(f"{a.get('label') or key[0]} ({key[1]}) sent to the desktop")
+        else:
+            write_json(spool("drafts", f"{rec['id']}.json"), rec)
+            out.append(f"{a.get('label') or key[0]} ({key[1]}) waits for approval")
+    return out
+
+
+def act_results():
+    """Log what the desktop did with the site actions (SPOOL/act/result/)."""
+    rdir = spool("act", "result")
+    if not os.path.isdir(rdir):
+        return
+    known = set(users())
+    for n in sorted(os.listdir(rdir)):
+        if not n.endswith(".json"):
+            continue
+        path = os.path.join(rdir, n)
+        res = read_json(path, {})
+        user = res.get("user") if isinstance(res, dict) else None
+        if user in known:
+            what = f"{res.get('site')} {res.get('action')} on {str(res.get('url'))[:150]}"
+            if res.get("posted"):
+                line = f"agent: {what}: posted" + ("" if res.get("seen") else " (but not seen on the page afterwards)")
+            else:
+                line = f"agent: {what}: not done: {one_line(str(res.get('error')), 200)}"
+            write_status(user, line)
+            log(f"{user}: {line}")
+        os.unlink(path)
 
 
 def agent_results():
@@ -1119,13 +1229,16 @@ def is_expanded_copy(user, msg):
     return bool(tag) and tag in load_expand_state(user)["done"]
 
 
-def expand_step(user, mailbox, uid, msg):
-    """Queue a message the filters tagged Expand: a line for the log."""
-    if msg.header("X-Mailhub-Expanded").strip():
-        return "expand: expanded already"
+def expand_step(user, mailbox, uid, msg, agent=None):
+    """Queue a message the filters tagged Expand: a line for the log. agent: the
+    agent's mode, when it is to be asked about the expanded message afterwards."""
+    if msg.header("X-Mailhub-Expanded").strip() or not msg.header("Message-ID").strip():
+        why = "expanded already" if msg.header("X-Mailhub-Expanded").strip() else \
+            "no Message-ID, so it could not be found again"
+        if agent:
+            return f"expand: {why}; " + agent_step(user, mailbox, uid if mailbox == "INBOX" else None, msg, agent)
+        return f"expand: {why}"
     message_id = msg.header("Message-ID").strip()
-    if not message_id:
-        return "expand: no Message-ID, so it could not be found again"
     st = load_expand_state(user)
     job_id = new_job_id(user, uid)
     os.makedirs(spool("expand", "queue"), exist_ok=True)
@@ -1138,8 +1251,10 @@ def expand_step(user, mailbox, uid, msg):
                {"id": job_id, "user": user, "subject": decode(msg.header("Subject")),
                 "from": decode(msg.header("From")), "created": now_iso(), "created_t": time.time()})
     st["pending"][job_id] = {"mailbox": mailbox, "message_id": message_id, "when": time.time()}
+    if agent:
+        st["pending"][job_id]["agent"] = agent
     save_expand_state(user, st)
-    return "expand: sent to the desktop"
+    return "expand: sent to the desktop" + ("; the agent is asked after" if agent else "")
 
 
 def locate(user, message_id, mailbox_first=None):
@@ -1215,7 +1330,7 @@ def build_expanded(raw, res, job_id):
 def replace_message(user, job_id, pend, res):
     mailbox, uid = locate(user, pend["message_id"], pend.get("mailbox"))
     if not uid:
-        return "the message is gone (deleted?)"
+        return "the message is gone (deleted?)", None, None
     raw = fetch(user, mailbox, uid)
     flags = [f for f in flags_of(user, mailbox, uid) if f != "\\Recent"]
     new = build_expanded(raw, res, job_id)
@@ -1232,7 +1347,8 @@ def replace_message(user, job_id, pend, res):
         doveadm("flags", "add", "-u", user, " ".join(flags), "mailbox", mailbox, "uid", got[-1])
     if got:
         doveadm("expunge", "-u", user, "mailbox", mailbox, "uid", str(uid))
-    return f"expanded in {mailbox}"
+        return f"expanded in {mailbox}", mailbox, int(got[-1])
+    return f"expanded in {mailbox}", None, None
 
 
 def expand_results():
@@ -1254,13 +1370,18 @@ def expand_results():
         pend = st["pending"].pop(job_id, None)
         if pend:
             save_expand_state(user, st)
+            where = (None, None)
             try:
-                line = replace_message(user, job_id, pend, res) if res.get("ok") else \
-                    f"not expanded: {res.get('error', '?')}"
+                if res.get("ok"):
+                    line, *where = replace_message(user, job_id, pend, res)
+                else:
+                    line = f"not expanded: {res.get('error', '?')}"
             except RuntimeError as e:
                 line = f"not expanded: {e}"
             if res.get("ok") and res.get("errors"):
                 line += f" (some links not: {'; '.join(res['errors'])[:200]})"
+            if pend.get("agent"):
+                line += "; " + agent_after_expanding(user, pend, res if where[1] else None, *where)
             write_status(user, f"expand: {job_id}: {line}")
             log(f"{user}: expand: {job_id}: {line}")
         os.unlink(path)
@@ -1441,9 +1562,12 @@ def process_user(user, rules):
                 if p:
                     where = carry_out(user, "INBOX", uid, p)
                     line = f"uid {uid} {one_line(msg.subject)!r}: {', '.join(p.hits)} -> {p.describe()}"
-                    if p.agent:
+                    if p.agent and p.expand:
+                        # the agent is asked once the message is expanded (or could not be)
+                        line += "; " + expand_step(user, where, uid, msg, agent=p.agent)
+                    elif p.agent:
                         line += "; " + agent_step(user, where, uid if where == "INBOX" else None, msg, p.agent)
-                    if p.expand:
+                    elif p.expand:
                         line += "; " + expand_step(user, where, uid, msg)
                     log(f"{user}: {line}")
                     write_status(user, line)
@@ -1489,6 +1613,7 @@ def serve():
             log(f"agent results: {e!r}")
         try:
             expand_results()
+            act_results()
         except Exception as e:
             log(f"expand results: {e!r}")
         try:

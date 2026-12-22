@@ -2,8 +2,26 @@
  "label": "LinkedIn",
  "from": "@([a-z0-9-]+\\.)?linkedin\\.com$",
  "links": "^https://(www\\.)?linkedin\\.com/(comm/)?(feed/update/|posts/|pulse/|messaging/thread/|events/)",
+ "follow": "^https://(www\\.)?linkedin\\.com/(feed/update/|posts/)",
  "signed_out": "linkedin\\.com/(login|authwall|uas/login|checkpoint|signup)",
  "sign_in": "https://www.linkedin.com/login",
  "max_links": 3,
- "min_text": 40
+ "min_text": 40,
+ "actions": {
+  "comment": {
+   "label": "comment on the post",
+   "url": "^https://(www\\.)?linkedin\\.com/(feed/update/|posts/)",
+   "open": "button.comment-button, button[aria-label^='Comment' i]",
+   "box": ".comments-comment-box__form [contenteditable='true'], .comments-comment-texteditor [contenteditable='true']",
+   "submit": "button[class*='comments-comment-box__submit-button'], [class*='comments-comment-box'] button[type='submit']",
+   "max": 1250
+  },
+  "reply": {
+   "label": "reply in the message thread",
+   "url": "^https://(www\\.)?linkedin\\.com/messaging/thread/",
+   "box": ".msg-form__contenteditable[contenteditable='true'], .msg-form [contenteditable='true']",
+   "submit": "button[class*='msg-form__send-button'], .msg-form button[type='submit']",
+   "max": 3000
+  }
+ }
 }

@@ -37,6 +37,17 @@ if "JavaScript page scripts" in " ".join(a):
     open(path, "w").write("".join(l + "\n" for l in lines[1:]))
     print(json.dumps({"type": "result", "is_error": False, "result": "", "structured_output": json.loads(lines[0])}))
     sys.exit(0)
+if "Site actions you may take" in prompt:
+    # an expanded message with site actions offered: comment on the first post
+    # listed, and try one page that was not offered (the hub must refuse it)
+    import re
+    offered = re.findall(r"^- action '(\w+)' \(.*\), url (\S+)$", prompt, re.M)
+    url = next(u for a, u in offered if a == "comment")
+    d = {"action": "none", "reason": "the owner asked for a comment on the post",
+         "site_actions": [{"action": "comment", "url": url, "text": "Good point about the physics. (test)"},
+                          {"action": "comment", "url": "http://127.0.0.1:8099/post/1", "text": "Not offered."}]}
+    print(json.dumps({"type": "result", "is_error": False, "result": "", "structured_output": d}))
+    sys.exit(0)
 subject = next((l[9:] for l in prompt.splitlines() if l.startswith("Subject: ")), "")
 if subject.startswith("Fail"):
     print(json.dumps({"type": "result", "is_error": True, "result": "Rate limited (test)"}))

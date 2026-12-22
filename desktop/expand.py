@@ -3,6 +3,9 @@
 # (LinkedIn: "X commented on your post", with the post only on the site).
 #   mailhub-expand             answer the hub's queue (the desktop runs this, as tb)
 #   mailhub-expand run SITE URL   run SITE's script on URL and print what it found
+#   mailhub-expand act SITE ACTION URL TEXT [--dry-run]
+#                              carry out one of SITE's actions (say, comment on
+#                              a post); --dry-run stops short of posting
 #
 # The hub's rules engine queues each message a filter tags Expand in
 # SPOOL/expand/queue/ (ID.json, ID.eml). Each site (LinkedIn for now) has a
@@ -23,6 +26,15 @@
 # signed-in session: Claude is told it may only read the page, scroll, and
 # open "see more" and comment lists, and a script that uses the network,
 # cookies, storage or navigation is refused.
+#
+# Actions (SITE.json "actions": a comment on a post, a reply in a message
+# thread) are what the hub's agent may do on the site in the owner's name,
+# once the owner approves (Agent-draft) or straight away (Agent). The hub
+# queues them in SPOOL/act/queue/ID.json; they are carried out here by this
+# program (never by a script Claude wrote): open the page, type the text into
+# the site's box, press its button, look for the text on the page, and answer
+# in SPOOL/act/result/ID.json. One that may have been posted is never tried
+# again.
 import email
 import email.header
 import email.policy
@@ -239,6 +251,11 @@ def message_links(msg):
     return out
 
 
+def link_key(h):
+    u = urllib.parse.urlsplit(h)
+    return (u.netloc.lower(), u.path.rstrip("/"))
+
+
 def links_for(msg, site):
     """The site's links in the message, the first few, one per page (query left off when comparing)."""
     seen, out = set(), []
@@ -246,8 +263,7 @@ def links_for(msg, site):
         h = h.replace("&amp;", "&")
         if not re.search(site["links"], h):
             continue
-        u = urllib.parse.urlsplit(h)
-        key = (u.netloc.lower(), u.path.rstrip("/"))
+        key = link_key(h)
         if key in seen:
             continue
         seen.add(key)
@@ -370,6 +386,12 @@ def check_result(res, site):
     return None
 
 
+def actions_for(site, url):
+    """The site's actions that fit the page at url."""
+    return [{"action": a, "label": d.get("label", a)} for a, d in (site.get("actions") or {}).items()
+            if re.search(d["url"], url or "")]
+
+
 def clean_result(res):
     def s(v, n):
         return v.strip()[:n] if isinstance(v, str) else ""
@@ -433,6 +455,82 @@ def refused(script):
     return f"it uses {m.group(0).strip()!r}, which scripts may not" if m else None
 
 
+# ------------------------------------------------------------------ actions
+
+def norm(t):
+    return re.sub(r"\s+", " ", t or "").strip()
+
+
+def run_action(site, action, url, text, dry_run=False):
+    """Carry out one of the site's actions: {"ok", "posted", "error", "signed_out", "url"}.
+    posted: the button was pressed (so it must not be tried again)."""
+    d = (site.get("actions") or {}).get(action)
+    if not d:
+        return {"ok": False, "posted": False, "error": f"{site.get('label')} has no action {action!r}"}
+    if not re.search(d["url"], url):
+        return {"ok": False, "posted": False, "error": f"{url} is not a page to {d.get('label', action)} on"}
+    text = (text or "").strip()
+    if not text or len(text) > int(d.get("max", 1000)):
+        return {"ok": False, "posted": False, "error": f"the text is empty or longer than {d.get('max', 1000)}"}
+    tab = Tab()
+    stage = ["opening"]
+    try:
+        return _run_action(tab, site, d, url, text, dry_run, stage)
+    except Exception as e:
+        # once the button may have been pressed, it counts as posted: never twice
+        return {"ok": False, "posted": stage[0] == "pressing", "error": f"{stage[0]}: {e!r}"[:300]}
+    finally:
+        tab.close()
+
+
+def _run_action(tab, site, d, url, text, dry_run, stage):
+    final = tab.goto(url, settle=4)
+    if site.get("signed_out") and re.search(site["signed_out"], final or ""):
+        return {"ok": False, "posted": False, "signed_out": True, "url": final}
+    stage[0] = "typing"
+    found = tab.evaluate(f"""(async () => {{ {PRELUDE}
+      let b = await waitFor({json.dumps(d["box"])}, 8000);
+      const open = {json.dumps(d.get("open") or "")};
+      if (!b && open) {{ const o = $(open); if (o) {{ o.click(); b = await waitFor({json.dumps(d["box"])}, 8000); }} }}
+      if (!b) return false;
+      b.scrollIntoView({{block: "center"}}); b.focus(); b.click(); await sleep(300); b.focus();
+      return true; }})()""", timeout=30)
+    if not found:
+        return {"ok": False, "posted": False, "error": "the page has no box to write in", "url": final}
+    tab.call("Input.insertText", {"text": text})
+    time.sleep(1)
+    typed = tab.evaluate(f"""(() => {{ const b = document.querySelector({json.dumps(d["box"])});
+      return b ? (b.innerText || b.textContent || "") : ""; }})()""", timeout=10)
+    if norm(text)[:60] not in norm(typed):
+        return {"ok": False, "posted": False, "error": "the text did not go into the box", "url": final}
+    if dry_run:
+        button = tab.evaluate(f"""(async () => {{ {PRELUDE}
+          for (let i = 0; i < 25; i++) {{
+            if ($$({json.dumps(d["submit"])}).find(x => !x.disabled && x.offsetParent !== null)) return true;
+            await sleep(200);
+          }}
+          return false; }})()""", timeout=15)
+        tab.evaluate(f"""(() => {{ const b = document.querySelector({json.dumps(d["box"])});
+          if (b) {{ b.focus(); document.execCommand("selectAll"); document.execCommand("delete"); }} }})()""")
+        return {"ok": bool(button), "posted": False, "dry_run": True, "button": bool(button), "url": final}
+    stage[0] = "pressing"
+    pressed = tab.evaluate(f"""(async () => {{ {PRELUDE}
+      for (let i = 0; i < 25; i++) {{
+        const s = $$({json.dumps(d["submit"])}).find(x => !x.disabled && x.offsetParent !== null);
+        if (s) {{ s.click(); return true; }}
+        await sleep(200);
+      }}
+      return false; }})()""", timeout=15)
+    if not pressed:
+        return {"ok": False, "posted": False, "error": "the page's button to post was not there", "url": final}
+    time.sleep(5)
+    page = tab.evaluate("document.body ? document.body.innerText : ''", timeout=10) or ""
+    box = tab.evaluate(f"""(() => {{ const b = document.querySelector({json.dumps(d["box"])});
+      return b ? (b.innerText || "") : ""; }})()""", timeout=10) or ""
+    seen = norm(text)[:60] in norm(page).replace(norm(box), "")
+    return {"ok": True, "posted": True, "seen": seen, "url": final}
+
+
 # ------------------------------------------------------------------ the queue
 
 class Expander:
@@ -486,7 +584,8 @@ class Expander:
         self.status["browser"] = True
         ctx = {"subject": job.get("subject", ""), "from": frm}
         sections, errors = [], []
-        for url in links:
+        seen = {link_key(u) for u in links}
+        for url in links:                  # grows with the posts a page links to (site "follow")
             ctx["url"] = url
             script, origin = script_of(name)
             r = run_script(site, script, url, ctx)
@@ -497,17 +596,31 @@ class Expander:
                 return None
             self.status["signed_out"].pop(name, None)
             if "result" in r:
-                sections.append(dict(clean_result(r["result"]), url=r["url"]))
+                sections.append(dict(clean_result(r["result"]), url=r["url"], actions=actions_for(site, r["url"])))
+                self.follow(site, r["result"], links, seen)
                 continue
             log(f"{job['id']}: {name} script ({origin}) on {url}: {r['error']}")
             fixed = self.rewrite(name, site, script, r, ctx, job)
             if fixed:
-                sections.append(dict(fixed, url=r["url"]))
+                sections.append(dict(fixed[0], url=r["url"], actions=actions_for(site, r["url"])))
+                self.follow(site, fixed[1], links, seen)
             else:
                 errors.append(r["error"])
         if sections:
             return {"ok": True, "site": name, "sections": sections, "errors": errors}
         return {"ok": False, "site": name, "error": "; ".join(errors)[:1000]}
+
+    def follow(self, site, res, links, seen):
+        """Add the links a page's script found (posts shared in a message) to those to open."""
+        pat = site.get("follow")
+        found = res.get("links") if isinstance(res, dict) else None
+        if not pat or not isinstance(found, list):
+            return
+        for u in found:
+            if (isinstance(u, str) and re.search(pat, u) and link_key(u) not in seen
+                    and len(links) < int(site.get("max_links", 3)) + 2):
+                seen.add(link_key(u))
+                links.append(u)
 
     def rewrite(self, name, site, script, failure, ctx, job):
         """Have Claude write a new script, try it on the same page; its result if it works."""
@@ -536,17 +649,63 @@ class Expander:
                 keep_script(name, new, notes, r["url"])
                 self.status["rewrites"] += 1
                 log(f"{name}: new script kept ({notes})")
-                return clean_result(r["result"])
+                return clean_result(r["result"]), r["result"]
             if r.get("signed_out"):
                 return None
             log(f"{name}: new script failed too: {r['error']}")
             failure, script = r, new
         return None
 
+    def act(self, all_sites):
+        """The hub's queued actions (SPOOL/act/queue/), one try each unless nothing was posted."""
+        for jp in sorted(glob.glob(os.path.join(SPOOL, "act", "queue", "*.json")), key=os.path.getmtime):
+            jid = os.path.basename(jp)[:-5]
+            if self.waiting.get(jid, 0) > time.time():
+                continue
+            job = read_json(jp)
+            if not isinstance(job, dict) or job.get("id") != jid:
+                continue
+            site = all_sites.get(job.get("site"))
+            if not site:
+                res = {"ok": False, "posted": False, "error": f"no site {job.get('site')!r}"}
+            elif not browser_up():
+                self.status["browser"] = False
+                return
+            else:
+                try:
+                    res = run_action(site, job.get("action"), str(job.get("url", "")), job.get("text"))
+                except Exception as e:     # no tab: the browser went away
+                    res = {"ok": False, "posted": False, "error": f"opening: {e!r}"[:300]}
+                # tried again later: signed out, or the browser failed before anything was typed
+                if not res.get("posted") and time.time() - job.get("created_t", time.time()) < GIVE_UP and \
+                        (res.get("signed_out") or str(res.get("error", "")).startswith("opening:")):
+                    if res.get("signed_out"):
+                        self.status["signed_out"][job["site"]] = {"since": now_iso(), "url": res.get("url")}
+                        self.show_sign_in(job["site"], site)
+                    self.waiting[jid] = time.time() + SIGNED_OUT_RETRY
+                    continue
+            res.update(id=jid, user=job.get("user"), site=job.get("site"), action=job.get("action"),
+                       url=job.get("url"), when=now_iso())
+            write_json(os.path.join(SPOOL, "act", "result", f"{jid}.json"), res)
+            try:
+                os.unlink(jp)
+            except FileNotFoundError:
+                pass
+            self.status["acted"] = self.status.get("acted", 0) + 1
+            self.status["last_action"] = {k: res.get(k) for k in ("id", "when", "site", "action", "url", "ok",
+                                                                  "posted", "seen", "error")}
+            log(f"{jid}: {job.get('action')} on {job.get('url')}: "
+                + ("posted" + ("" if res.get("seen") else " (not seen on the page afterwards)") if res.get("posted")
+                   else "not done: " + str(res.get("error"))))
+
     def loop(self):
-        log(f"answering {os.path.join(SPOOL, 'expand', 'queue')}")
+        log(f"answering {os.path.join(SPOOL, 'expand', 'queue')} and {os.path.join(SPOOL, 'act', 'queue')}")
         while True:
             all_sites = sites()
+            try:
+                self.act(all_sites)
+            except Exception as e:
+                log(f"actions: {e!r}")
             jobs = sorted(glob.glob(os.path.join(SPOOL, "expand", "queue", "*.json")), key=os.path.getmtime)
             for jp in jobs:
                 jid = os.path.basename(jp)[:-5]
@@ -599,8 +758,15 @@ def main():
         r.pop("snapshot", None)
         print(json.dumps(dict(r, script=origin), indent=1, ensure_ascii=False))
         return
+    if sys.argv[1:2] == ["act"] and len(sys.argv) in (6, 7):
+        dry = sys.argv[6:] == ["--dry-run"]
+        if len(sys.argv) == 7 and not dry:
+            sys.exit("usage: mailhub-expand act SITE ACTION URL TEXT [--dry-run]")
+        r = run_action(sites()[sys.argv[2]], sys.argv[3], sys.argv[4], sys.argv[5], dry_run=dry)
+        print(json.dumps(r, indent=1, ensure_ascii=False))
+        return
     if len(sys.argv) > 1:
-        sys.exit("usage: mailhub-expand [run SITE URL]")
+        sys.exit("usage: mailhub-expand [run SITE URL | act SITE ACTION URL TEXT [--dry-run]]")
     Expander().loop()
 
 

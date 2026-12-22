@@ -155,6 +155,22 @@ storage, navigation or eval is refused. A page that wants a sign-in leaves
 the message waiting (the site's sign-in page is opened in the browser, and
 the Agent page says so) until the browser is signed in, for up to two days.
 
+Mail a filter tags both **Expand** and **Agent** (or **Agent-draft**) goes to
+the agent once it is expanded, so Claude reads what is on the site, not the
+bare notification. A message thread's script also reports who sent each
+message (name and profile link) and the posts shared in it, which are opened
+too. The agent may then act on the site in the owner's name, on the pages it
+was shown only: comment on a post, reply in the message thread (a site's
+`actions` in `SITE.json`). It acts on a request in the messages only when the
+owner's instructions name the sender (by profile link) as someone who may
+ask. With Agent-draft every action waits on the Agent page (edit the text,
+Post it or Discard); with Agent it goes ahead unless Claude holds it. The
+desktop carries actions out with its own fixed code, not a script Claude
+wrote: it types the text into the page's box, presses its button, looks for
+the text on the page, and never tries one twice once the button may have been
+pressed; the Rules log says how it went. `mailhub-expand act SITE ACTION URL
+TEXT --dry-run` in the desktop types and clears the text without posting.
+
 Mail users are not Linux users. Names and password hashes live only in the
 `users` file; every Maildir is owned by one service account (vmail, uid 5000)
 inside the container. A mail login never opens a shell, and changing one

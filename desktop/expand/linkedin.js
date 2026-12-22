@@ -7,11 +7,24 @@ async (ctx) => {
   const path = location.pathname;
   if (/\/messaging\//.test(path)) {
     await waitFor(".msg-s-message-list, .msg-s-event-listitem", 10000);
+    // Each message with who sent it (name and profile link: a group of
+    // messages names its sender once) and the posts shared in it, which are
+    // returned in links for the hub to open too.
+    let who = "", profile = "";
+    const links = [];
     out.text = $$(".msg-s-event-listitem").slice(-10).map(m => {
-      const who = text($(".msg-s-message-group__name", m));
+      const name = text($(".msg-s-message-group__name", m));
+      const prof = $("a.msg-s-event-listitem__link[href*='/in/'], a.msg-s-message-group__profile-link[href*='/in/']", m);
+      if (name) { who = name; profile = prof ? prof.href.split("?")[0] : ""; }
       const body = text($(".msg-s-event-listitem__body", m));
-      return body ? (who ? who + ": " : "") + body : "";
+      const shared = $$("a[href*='/feed/update/'], a[href*='/posts/']", m).map(a => a.href.split("?")[0])
+        .filter((h, i, all) => all.indexOf(h) === i);
+      for (const h of shared) if (!links.includes(h)) links.push(h);
+      if (!body && !shared.length) return "";
+      return (who ? who + (profile ? ` <${profile}>` : "") + ": " : "") + body +
+        shared.map(h => `\n[shared a post: ${h}]`).join("");
     }).filter(Boolean).join("\n\n");
+    out.links = links;
     out.complete = true;   // a message thread may be one short message
     return out;
   }

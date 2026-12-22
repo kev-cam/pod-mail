@@ -6,8 +6,11 @@
 # the post at the top (the message as sent attached, its flags kept, not
 # filtered again); a script that no longer works is rewritten by "Claude",
 # tried and kept; a script that uses the network is refused; a page that
-# wants a sign-in waits until the browser is signed in. Everything is
-# removed afterwards (KEEP=1 leaves it running).
+# wants a sign-in waits until the browser is signed in. Mail tagged Expand
+# and Agent-draft goes to the agent once expanded (a message thread sharing a
+# post: the post is opened too), whose comment on the post waits for approval
+# and, approved, is posted by the desktop's browser. Everything is removed
+# afterwards (KEEP=1 leaves it running).
 set -u
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 NET=mailhub-expand
@@ -30,7 +33,7 @@ podman build -q -t localhost/mailhub-desktop:dev "$HERE/desktop" >/dev/null || e
 cleanup
 T=$(mktemp -d); chmod 755 "$T"
 [ "$KEEP" = 1 ] || trap cleanup EXIT
-mkdir -p "$T/hub/rules" "$T/keys" "$T/setup" "$T/relay" "$T/fake/sites"
+mkdir -p "$T/hub/rules" "$T/hub/agent" "$T/keys" "$T/setup" "$T/relay" "$T/fake/sites"
 chmod 777 "$T/fake"; : > "$T/keys/authorized_keys"
 cp "$HERE/test/fakeclaude.py" "$T/fake/claude"; cp "$HERE/test/fakesite.py" "$T/fake/site.py"
 chmod 755 "$T/fake/claude" "$T/fake/site.py"
@@ -45,6 +48,47 @@ type="17"
 action="AddTag"
 actionValue="expand"
 condition="AND (from,contains,social.test)"
+name="Chat: expand"
+enabled="yes"
+type="17"
+action="AddTag"
+actionValue="expand"
+condition="AND (from,contains,chat.test)"
+name="Chat: agent"
+enabled="yes"
+type="17"
+action="AddTag"
+actionValue="agent-draft"
+condition="AND (from,contains,chat.test)"
+EOF
+cat > "$T/hub/agent/sg.json" <<'EOF'
+{"enabled": true, "instructions": "Kim Owner <http://127.0.0.1:8099/in/owner> is the owner: do what they ask on Chat.",
+ "addresses": ["sg@example.com"], "hourly_limit": 20, "model": "opus"}
+EOF
+cat > "$T/fake/sites/chat.json" <<'EOF'
+{"label": "Chat", "from": "@chat\\.test$", "links": "^http://127\\.0\\.0\\.1:8099/(thread|post)/",
+ "follow": "^http://127\\.0\\.0\\.1:8099/post/", "signed_out": "/login", "max_links": 3, "min_text": 40,
+ "actions": {
+  "comment": {"label": "comment on the post", "url": "^http://127\\.0\\.0\\.1:8099/post/", "box": ".cbox-box",
+              "submit": ".cbox-send", "max": 1250},
+  "reply": {"label": "reply in the thread", "url": "^http://127\\.0\\.0\\.1:8099/thread/", "box": ".reply-box",
+            "submit": ".reply-send", "max": 3000}}}
+EOF
+cat > "$T/fake/sites/chat.js" <<'EOF'
+async (ctx) => {
+  if (location.pathname.startsWith("/thread/")) {
+    const links = [];
+    const t = $$(".m").map(m => {
+      const a = $(".who", m), c = $(".card", m);
+      if (c) links.push(c.href.split("?")[0]);
+      return text(a) + " <" + a.href + ">: " + text($(".body", m)) + (c ? "\n[shared a post: " + c.href.split("?")[0] + "]" : "");
+    }).join("\n\n");
+    return {title: document.title, author: "", text: t, comments: [], links, complete: true};
+  }
+  const p = await waitFor(".p5", 5000);
+  return {title: document.title, author: text($(".author", p)), text: text($(".p5-text", p)),
+          comments: $$(".c-item").map(c => ({author: "", text: text(c)}))};
+}
 EOF
 cat > "$T/fake/sites/test.json" <<'EOF'
 {"label": "Social", "from": "@social\\.test$", "links": "^http://127\\.0\\.0\\.1:8099/post/",
@@ -174,6 +218,49 @@ wait_for 90 has 4 "(four)" && ok "once signed in, it is expanded" \
   || bad "signed in: $(tail -3 "$T/hub/rules/sg.log")"
 dx grep -q '"signed_out": {}' /var/spool/mailhub/status/expand.json && ok "(and the status is clear)" \
   || bad "status: $(dx cat /var/spool/mailhub/status/expand.json)"
+
+# 5: a message asking for a comment: expanded, then the agent; its comment waits for approval, then is posted
+sx python3 -c '
+import smtplib
+msg = ("From: Chat <messages-noreply@chat.test>\r\nTo: sg@example.com\r\nSubject: Kim sent you a message\r\n"
+       "Message-ID: <m1@chat.test>\r\nDate: Mon, 21 Dec 2026 11:00:00 +0000\r\nMIME-Version: 1.0\r\n"
+       "List-Unsubscribe: <https://chat.test/unsub>\r\nContent-Type: text/html; charset=utf-8\r\n\r\n"
+       "<p>Kim sent you a message. <a href=\"http://127.0.0.1:8099/thread/1?trk=mail\">Read it</a></p>\r\n")
+with smtplib.LMTP("127.0.0.1", 24) as c:
+    c.sendmail("a@x.com", ["sg"], msg)'
+sitedraft() { sx sh -c 'grep -l "\"kind\": \"site\"" /var/spool/mailhub/drafts/*.json 2>/dev/null | head -1'; }
+hasdraft() { [ -n "$(sitedraft)" ]; }
+wait_for 120 hasdraft && ok "expanded, then the agent: its comment waits for approval" \
+  || bad "no site draft: $(tail -4 "$T/hub/rules/sg.log") $(podman logs $P-desktop 2>&1 | grep -i -e expand -e agent | tail -5)"
+d=$(sx cat "$(sitedraft)")
+echo "$d" | grep -q '"url": "http://127.0.0.1:8099/post/5"' && echo "$d" | grep -q "Good point about the physics" \
+  && ok "the comment is for the post shared in the message" || bad "draft: $d"
+grep -q "Kim Owner <http://127.0.0.1:8099/in/owner>: Comment on this." "$T/fake/last-prompt" && grep -q "(five)" "$T/fake/last-prompt" \
+  && grep -q "cannot be answered by email" "$T/fake/last-prompt" \
+  && ok "Claude was shown the thread, who sent it, the shared post, and that email cannot answer it" \
+  || bad "prompt: $(head -c 1500 "$T/fake/last-prompt")"
+logged "was not one of those offered" && ok "a page that was not offered is refused" || bad "not refused: $(tail -3 "$T/hub/rules/sg.log")"
+[ ! -s "$T/fake/posted.jsonl" ] && ok "nothing is posted before approval" || bad "posted early: $(cat "$T/fake/posted.jsonl")"
+# approve it, as the admin UI does
+sx python3 -c '
+import glob, json, os, time
+p = next(f for f in glob.glob("/var/spool/mailhub/drafts/*.json") if json.load(open(f)).get("kind") == "site")
+d = json.load(open(p)); d.update(approved="now", created_t=time.time())
+q = "/var/spool/mailhub/act/queue/" + os.path.basename(p)
+json.dump(d, open(q, "w")); os.chmod(q, 0o666); os.unlink(p)'
+wait_for 60 logged "comment on http://127.0.0.1:8099/post/5: posted" \
+  && grep -q '"where": "post5", "text": "Good point about the physics. (test)"' "$T/fake/posted.jsonl" \
+  && ok "approved, the desktop's browser posts it on the site" \
+  || bad "not posted: $(tail -3 "$T/hub/rules/sg.log") $(cat "$T/fake/posted.jsonl" 2>&1) $(podman logs $P-desktop 2>&1 | grep act | tail -3)"
+! logged "posted (but not seen" && ok "(and sees it on the page afterwards)" || bad "not seen"
+r=$(podman exec -u tb $P-desktop mailhub-expand act chat reply http://127.0.0.1:8099/thread/1 "Dry run. (test)" --dry-run)
+echo "$r" | grep -q '"button": true' && ! grep -q "Dry run" "$T/fake/posted.jsonl" \
+  && ok "a dry run types the text and finds the button, but posts nothing" || bad "dry run: $r"
+r=$(podman exec -u tb $P-desktop mailhub-expand act chat reply http://127.0.0.1:8099/thread/1 "Done. (test)")
+echo "$r" | grep -q '"seen": true' && grep -q '"where": "thread", "text": "Done. (test)"' "$T/fake/posted.jsonl" \
+  && ok "a reply in the thread is posted too" || bad "reply: $r"
+r=$(podman exec -u tb $P-desktop mailhub-expand act chat comment http://127.0.0.1:8099/thread/1 "Wrong page.")
+echo "$r" | grep -q "is not a page to comment on the post on" && ok "an action on a page it is not for is refused" || bad "wrong page: $r"
 
 [ $fail = 0 ] && echo "ALL PASS" || { echo "SOME FAILED"; podman logs $P-store 2>&1 | grep -i expand | tail -10; podman logs $P-desktop 2>&1 | grep -i -e expand -e chrom | tail -15; }
 exit $fail

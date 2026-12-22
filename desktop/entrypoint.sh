@@ -97,7 +97,7 @@ rm -rf /home/tb/.xpra/* /run/user/1000/xpra
 SPOOL=/var/spool/mailhub
 for d in $SPOOL $SPOOL/send $SPOOL/send/active $SPOOL/send/sent $SPOOL/send/failed $SPOOL/status \
          $SPOOL/drafts $SPOOL/agent $SPOOL/agent/queue $SPOOL/agent/result \
-         $SPOOL/expand $SPOOL/expand/queue $SPOOL/expand/result; do
+         $SPOOL/expand $SPOOL/expand/queue $SPOOL/expand/result $SPOOL/act $SPOOL/act/queue $SPOOL/act/result; do
   install -d -m 777 $d; chmod 777 $d
 done
 (

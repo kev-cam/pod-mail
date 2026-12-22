@@ -925,6 +925,12 @@ def expand_card():
     if last:
         out += (f"<p class=muted>Last: {esc(last.get('when'))} {esc(last.get('subject'))}: "
                 + ("expanded" if last.get("ok") else f"<span class=err>{esc(last.get('error'))}</span>") + "</p>")
+    la = st.get("last_action") or {}
+    if la:
+        out += (f"<p class=muted>Last action on a site: {esc(la.get('when'))} {esc(la.get('site'))} "
+                f"{esc(la.get('action'))} on {esc(str(la.get('url'))[:100])}: "
+                + (("posted" + ("" if la.get("seen") else " (not seen on the page afterwards)")) if la.get("posted")
+                   else f"<span class=err>{esc(la.get('error'))}</span>") + "</p>")
     hist = []
     try:
         with open(os.path.join(DESKTOP_HOME, ".mailhub-expand", "history.jsonl"), encoding="utf-8") as f:
@@ -1948,6 +1954,19 @@ your Claude subscription; Firefox there opens for the sign-in.</span></form>'''
         dhtml = ""
         for d in drafts:
             o = d.get("original") or {}
+            if d.get("kind") == "site":
+                url = str(d.get("url") or "")
+                link = (f'<a href="{esc(url)}" target=_blank rel=noopener>{esc(url[:90])}</a>'
+                        if url.startswith("https://") else esc(url))
+                dhtml += f'''<div class=card><form method=post action="/agent/draft">{hidden}
+<input type=hidden name=id value="{esc(d.get('id'))}">
+<p><b>{esc(d.get('user'))}</b>: on {esc(d.get('site'))}, <b>{esc(d.get('label') or d.get('action'))}</b> {link}<br>
+<span class=muted>From the message from {esc(o.get('from'))}, {esc(o.get('date'))}: {esc(o.get('subject'))}.
+{esc(d.get('reason') or '')}</span></p>
+<textarea name=body rows=6 cols=90>{esc(d.get('text'))}</textarea><br>
+<button name=op value=send>Post it</button> <button name=op value=discard>Discard</button>
+<span class=muted>posted in your name by the desktop's browser</span></form></div>'''
+                continue
             dhtml += f'''<div class=card><form method=post action="/agent/draft">{hidden}
 <input type=hidden name=id value="{esc(d.get('id'))}">
 <p><b>{esc(d.get('user'))}</b>: to {esc(', '.join(d.get('to') or []))} — <b>{esc(d.get('subject'))}</b><br>
@@ -2007,7 +2026,8 @@ when it is not sure.</p>
 for you, file it, or always send the same reply), so those cost nothing. It never answers old mail fetched as
 history, mailing lists or bulk mail, automatic mail and bounces, no-reply addresses or your own addresses, a sender
 it answered in the last day, or more than the hourly limit. Claude gets no tools: it reads the message and says what
-to do; the hub only replies to the sender, files or tags the message, or adds a rule. Replies go out through the
+to do; the hub only replies to the sender, files or tags the message, or adds a rule, and, for mail
+expanded from a site (below), comments on the post or replies in the thread there, in your name. Replies go out through the
 desktop's Thunderbird, from the account the message came in on, and are filed in its Sent folder.</p>
 <h2>Claude</h2>{claude}
 <h2>Sending</h2>{sending}
@@ -2062,6 +2082,8 @@ desktop's Thunderbird, from the account the message came in on, and are filed in
         if not isinstance(d, dict):
             return self.flash("/agent", "err", "that draft is gone; reload the page")
         user = d.get("user", "")
+        if d.get("kind") == "site":
+            return self.site_draft(f, d, path, user, job_id)
         try:
             if f.get("op") == "send":
                 body = f.get("body", "").replace("\r\n", "\n").strip()
@@ -2081,6 +2103,26 @@ desktop's Thunderbird, from the account the message came in on, and are filed in
         except (ValueError, OSError) as e:
             return self.flash("/agent", "err", str(e))
         self.flash("/agent", "ok", text)
+
+    def site_draft(self, f, d, path, user, job_id):
+        what = f"{d.get('site')} {d.get('label') or d.get('action')} on {d.get('url')}"
+        try:
+            if f.get("op") == "send":
+                text = f.get("body", "").replace("\r\n", "\n").strip()
+                if not text:
+                    raise ValueError("the text is empty")
+                d.update(text=text, approved=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), created_t=time.time())
+                spool_write(os.path.join(SPOOL, "act", "queue", f"{job_id}.json"), d)
+                os.unlink(path)
+                self.app.site.rules_log(user, f"agent: {what}: approved and sent to the desktop")
+                msg = "Sent to the desktop, whose browser posts it in a few seconds; the Rules log says how it went."
+            else:
+                os.unlink(path)
+                self.app.site.rules_log(user, f"agent: {what}: discarded")
+                msg = "Discarded."
+        except (ValueError, OSError) as e:
+            return self.flash("/agent", "err", str(e))
+        self.flash("/agent", "ok", msg)
 
     def agent_rule_delete(self, f):
         try:

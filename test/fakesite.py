@@ -4,7 +4,11 @@
 #   /post/2   a new layout (.nx-body): the script must be rewritten
 #   /post/3   another new layout (.zz-body)
 #   /post/4   the new layout, behind a redirect to /login until FAKE/site-signed-in exists
+#   /thread/1 a message thread (chat.test's layout): the owner shares /post/5 and asks for a comment
+#   /post/5   a post with a comment box; what is posted (from it or from the thread's reply box)
+#             is appended to FAKE/posted.jsonl and shown on the page
 import http.server
+import json
 import os
 
 FAKE = os.environ.get("FAKE", "/fake")
@@ -19,9 +23,45 @@ PAGES = {
 }
 
 
+def posted(where):
+    try:
+        lines = open(os.path.join(FAKE, "posted.jsonl")).read().splitlines()
+    except FileNotFoundError:
+        return ""
+    return "".join(f'<li class="c-item">{json.loads(l)["text"]}</li>' for l in lines if json.loads(l)["where"] == where)
+
+
+# The site's own page script: a box (contenteditable) and a button that posts it to /posted
+def box(where, cls):
+    return (f'<div class="{cls}"><div class="{cls}-box" contenteditable="true"></div>'
+            f'<button class="{cls}-send" onclick="fetch(\'/posted\', {{method: \'POST\', body: JSON.stringify('
+            f'{{where: \'{where}\', text: this.previousElementSibling.innerText}})}}).then(() => location.reload())">'
+            'Post</button></div>')
+
+
 class H(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        if self.path == "/posted":
+            d = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+            with open(os.path.join(FAKE, "posted.jsonl"), "a") as f:
+                f.write(json.dumps({"where": d["where"], "text": d["text"]}) + "\n")
+            self.send_response(204)
+            self.end_headers()
+            return
+        self.send_response(404)
+        self.end_headers()
+
     def do_GET(self):
         path = self.path.split("?")[0]
+        if path == "/thread/1":
+            return self.page('<main><ul class="msgs"><li class="m"><a class="who" href="http://127.0.0.1:8099/in/owner">'
+                             'Kim Owner</a><p class="body">Comment on this.</p>'
+                             '<a class="card" href="http://127.0.0.1:8099/post/5?from=msg">A post</a></li>'
+                             f'{posted("thread")}</ul>{box("thread", "reply")}</main>', "Messaging | Chat")
+        if path == "/post/5":
+            return self.page(f'<main><article class="p5"><span class="author">Pat Poster</span><div class="p5-text">{LONG}'
+                             f' (five)</div><ul class="cmts">{posted("post5")}</ul>{box("post5", "cbox")}</article></main>',
+                             "Post 5 | Chat")
         if path == "/login":
             return self.page("<main><form><input name=u><button>Sign in</button></form></main>", "Sign in")
         n = path.rsplit("/", 1)[-1]
