@@ -28,7 +28,17 @@ async (ctx) => {
   out.text = text($(".update-components-text, .feed-shared-update-v2__description, .feed-shared-text", post));
   const more = $("button.comments-comments-list__load-more-comments-button", post);
   if (more) { more.click(); await sleep(1500); }
-  out.comments = $$("article.comments-comment-entity, article.comments-comment-item", post).slice(0, 20).map(c => ({
+  // "Most relevant" (the default) can show none of a post's comments; "Most
+  // recent" shows them all. Only the view changes.
+  const comment = "article.comments-comment-entity, article.comments-comment-item";
+  const sort = $(".comments-sort-order-toggle__trigger", post);
+  if (sort && !$(comment, post)) {
+    sort.click(); await sleep(800);
+    const recent = $$("[role='option'], li", $(".comments-sort-order-toggle__content", post) || post)
+      .find(o => /^most recent/i.test((o.textContent || "").trim()));
+    if (recent) { recent.click(); await waitFor(comment, 5000); }
+  }
+  out.comments = $$(comment, post).slice(0, 20).map(c => ({
     author: text($(".comments-comment-meta__description-title, .comments-post-meta__name-text", c)),
     text: text($(".comments-comment-item__main-content, .update-components-text", c)),
   }));
