@@ -135,12 +135,16 @@ expanded: a filter tags it **Expand**, the store queues it in
 links (the first few, one per page) in the desktop's browser
 (`mailhub-browser`: Chromium, a window of the Xpra session, with its own
 profile, which the owner signs in to the site once; its DevTools port
-listens inside the desktop only). There it runs the site's script, an
+listens inside the desktop only; or, with `MAILHUB_EXPAND_BROWSER=PORT` given
+to `deploy/install.sh`, a Chromium of the owner's already running on the hub's
+machine with that DevTools port, reached through a socket in `SITE/cdp`).
+There it runs the site's script, an
 async JavaScript function returning the post's title, author, text and
 comments. The store puts the message back with that at the top, the
 message as sent attached, its flags kept, in the folder it is in by then;
 the filters do not run on it again. When a script fails or finds too
-little, Claude (Claude Code, as for the agent, with no tools) is shown the
+little (fewer than `min_text` characters, unless it says that is all there
+is: `complete: true`), Claude (Claude Code, as for the agent, with no tools) is shown the
 script, what went wrong and an outline of the page, and writes a new one,
 which is tried on the same page and kept only if it works (at most 6 a day
 a site; kept with every earlier one and why, in `~/.mailhub-expand`, and

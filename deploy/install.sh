@@ -41,6 +41,12 @@
 #                          desktop in (it always goes in your own)
 #   MAILHUB_LOCAL_KEYS     files to copy desktop keys from (default
 #                          ~/.ssh/*.pub ~/.ssh/authorized_keys; "none": none)
+#   MAILHUB_EXPAND_BROWSER the DevTools port of a Chromium of yours, running
+#                          on this machine with --remote-debugging-port=PORT,
+#                          for link expansion to use instead of the desktop's
+#                          own (kept in SITE/expand-browser; "none": back to
+#                          the desktop's). It is reached through a socket in
+#                          SITE/cdp, not a network.
 #   MAILHUB_NAME           prefix for units, containers and volumes (default mailhub)
 #
 # For the services to run without a login session: loginctl enable-linger.
@@ -248,6 +254,39 @@ if [ -n "$DESKTOP" ]; then
 VolumeName=$N-$v
 EOF
   done
+  # Link expansion in a browser of the owner's (MAILHUB_EXPAND_BROWSER): a
+  # user service relays a socket in SITE/cdp to its DevTools port on this
+  # machine's loopback; the desktop relays its own loopback port to the socket.
+  SD=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
+  if [ -n "${MAILHUB_EXPAND_BROWSER-}" ]; then
+    case "$MAILHUB_EXPAND_BROWSER" in
+      none) rm -f "$SITE/expand-browser";;
+      *[!0-9]*|"") die "MAILHUB_EXPAND_BROWSER: a port number, or none";;
+      *) echo "$MAILHUB_EXPAND_BROWSER" > "$SITE/expand-browser";;
+    esac
+  fi
+  XB=$(cat "$SITE/expand-browser" 2>/dev/null || true)
+  if [ -n "$XB" ]; then
+    command -v socat >/dev/null || die "MAILHUB_EXPAND_BROWSER needs socat (Debian: sudo apt install socat)"
+    mkdir -p -m 700 "$SITE/cdp" "$SD"
+    cat > "$SD/$N-cdp.service" <<EOF
+# pod-mail: the desktop's way to the DevTools port 127.0.0.1:$XB of the owner's browser (written by deploy/install.sh)
+[Unit]
+Description=pod-mail link expansion browser relay ($N)
+
+[Service]
+ExecStart=$(command -v socat) UNIX-LISTEN:$SITE/cdp/browser.sock,fork,unlink-early,mode=600 TCP:127.0.0.1:$XB
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+EOF
+    systemctl --user daemon-reload; systemctl --user enable -q $N-cdp.service
+    echo "== link expansion uses the browser on 127.0.0.1:$XB"
+  else
+    [ -f "$SD/$N-cdp.service" ] && { systemctl --user disable -q --now $N-cdp.service 2>/dev/null || true; rm -f "$SD/$N-cdp.service"; }
+  fi
   # The key directory is mounted (not the file), so the admin UI's
   # replace-by-rename is seen at the next sign-in.
   cat > "$Q/$N-desktop.container" <<EOF
@@ -267,6 +306,7 @@ Volume=$SITE/relay:/etc/mailhub-relay:ro,z
 Volume=$N-desktop-home.volume:/home/tb
 Volume=$N-desktop-hostkeys.volume:/etc/ssh/keys
 Volume=$N-spool.volume:/var/spool/mailhub
+${XB:+Volume=$SITE/cdp:/run/mailhub-cdp:z}
 PublishPort=$DESKTOP:22
 
 [Service]
@@ -275,7 +315,7 @@ Restart=always
 [Install]
 WantedBy=default.target
 EOF
-  units="$units $N-desktop"
+  units="$units ${XB:+$N-cdp }$N-desktop"
   # find-xpra (xpra-tools) reads host files from hosts.d at startup: list
   # this desktop there, for the installing user and any MAILHUB_XPRA_HOSTS
   # directories (say, a Windows user's, whose ssh= line is needed there).

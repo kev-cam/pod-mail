@@ -120,10 +120,22 @@ done
 ) &
 # mailhub-expand: notification mail expanded from its links, in the
 # session's browser (mailhub-browser), with Claude rewriting a site's script
-# when it stops working.
+# when it stops working. With /run/mailhub-cdp mounted (install.sh,
+# MAILHUB_EXPAND_BROWSER) it is the owner's own browser instead, whose
+# DevTools socket is relayed to 127.0.0.1:9231 here.
+BROWSER_CHILD=--start-child=mailhub-browser
+if [ -d /run/mailhub-cdp ]; then
+  BROWSER_CHILD= MAILHUB_BROWSER_PORT=9231
+  (
+    while :; do
+      socat TCP-LISTEN:9231,bind=127.0.0.1,fork,reuseaddr UNIX-CONNECT:/run/mailhub-cdp/browser.sock || true
+      sleep 5
+    done
+  ) &
+fi
 (
   while :; do
-    runuser -u tb -- env HOME=/home/tb MAILHUB_SPOOL=$SPOOL ${MAILHUB_CLAUDE:+MAILHUB_CLAUDE=$MAILHUB_CLAUDE} \
+    runuser -u tb -- env HOME=/home/tb MAILHUB_SPOOL=$SPOOL ${MAILHUB_BROWSER_PORT:+MAILHUB_BROWSER_PORT=$MAILHUB_BROWSER_PORT} ${MAILHUB_CLAUDE:+MAILHUB_CLAUDE=$MAILHUB_CLAUDE} \
       ${MAILHUB_EXPAND_SITES:+MAILHUB_EXPAND_SITES=$MAILHUB_EXPAND_SITES} \
       ${MAILHUB_EXPAND_SIGNED_OUT_RETRY:+MAILHUB_EXPAND_SIGNED_OUT_RETRY=$MAILHUB_EXPAND_SIGNED_OUT_RETRY} mailhub-expand || true
     echo "mailhub-desktop: mailhub-expand ended; starting it again in 10 s" >&2
@@ -134,7 +146,7 @@ done
   while :; do
     rm -f /tmp/.X100-lock /tmp/.X11-unix/X100
     runuser -u tb -- env HOME=/home/tb USER=tb XDG_RUNTIME_DIR=/run/user/1000 BROWSER=firefox-esr \
-      xpra start :100 --daemon=no --start-child=mailhub-thunderbird --start-child=mailhub-browser --start="mailhub-admin-ui --if-setup" \
+      xpra start :100 --daemon=no --start-child=mailhub-thunderbird $BROWSER_CHILD --start="mailhub-admin-ui --if-setup" \
         --exit-with-children=no \
         --html=off ${MAILHUB_XPRA_OPTS:-} || true
     echo "mailhub-desktop: xpra session ended; starting it again in 5 s" >&2

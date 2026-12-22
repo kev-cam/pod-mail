@@ -115,7 +115,8 @@ has loaded. ctx holds {url, subject, from}. It must return an object:
   {title: string, author: string, text: string, comments: [{author: string, text: string}]}
 text is the main content the email points at (the post, the article, the message), in full; comments are the
 comments shown with it (the one the email is about first, if it can be told), at most 20. Use "" or [] for what
-is not there. If the page shows the content is gone or not visible to the owner, return text "" and say so in
+is not there. Set complete: true when text is short because the content itself is (a one-line message): the
+hub otherwise takes short text for a script that missed it. If the page shows the content is gone or not visible to the owner, return text "" and say so in
 title.
 
 Available helpers: sleep(ms), $(selector, root), $$(selector, root) (an array), text(element) (its visible text,
@@ -361,7 +362,7 @@ def check_result(res, site):
     t = res.get("text")
     if not isinstance(t, str):
         return "the script returned no text"
-    if len(t.strip()) < int(site.get("min_text", 40)):
+    if len(t.strip()) < int(site.get("min_text", 40)) and not (res.get("complete") is True and t.strip()):
         return f"the script found too little text ({len(t.strip())} characters: {t.strip()[:100]!r})"
     c = res.get("comments", [])
     if not isinstance(c, list) or not all(isinstance(x, dict) for x in c):

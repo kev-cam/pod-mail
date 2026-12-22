@@ -12,6 +12,7 @@ async (ctx) => {
       const body = text($(".msg-s-event-listitem__body", m));
       return body ? (who ? who + ": " : "") + body : "";
     }).filter(Boolean).join("\n\n");
+    out.complete = true;   // a message thread may be one short message
     return out;
   }
   if (/\/(pulse|events)\//.test(path)) {
