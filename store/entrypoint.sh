@@ -47,4 +47,14 @@ else
   rm -f /run/mailhub/doveadm.conf
 fi
 doveconf -n >/dev/null
+# The users' Thunderbird filters (SITE/rules/USER.dat) on their new mail.
+mkdir -p /etc/mailhub/rules
+(
+  sleep 3
+  while :; do
+    mailhub-rules serve || true
+    echo "mailhub-store: mailhub-rules ended; starting it again in 10 s" >&2
+    sleep 10
+  done
+) &
 exec dovecot -F

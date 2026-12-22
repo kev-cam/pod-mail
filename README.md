@@ -15,7 +15,7 @@ SimGuru email agent and for other mail-driven tools.
 | 2 | Outgoing through the Comcast relay with DKIM; optional SMTP/SMTPS intake; DNS tools | next |
 | 3 | Thunderbird over Xpra (**done**); webmail (Roundcube), HTTPS front door | part |
 | 4 | Attachments split out, served over HTTPS by message id | |
-| 5 | Thunderbird/FiltaQuilla filter rules converted to Sieve | |
+| 5 | Thunderbird/FiltaQuilla filters run on the hub (**done**); Reply/Forward through Thunderbird | part |
 | 6 | Catch-all for the HE alias domains, migration off HE | |
 | 7 | SimGuru email agent (drafts replies, never sends) | |
 
@@ -32,8 +32,42 @@ SimGuru email agent and for other mail-driven tools.
 - `sieve/users/<user>.sieve`: installed as that user's active script on start.
   Users can also manage their own scripts over ManageSieve.
 
+- `rules/<user>.dat`: the user's Thunderbird message filters
+  (`msgFilterRules.dat`, written by the admin UI's **Rules**), run by
+  `mailhub-rules` in the store on every new INBOX message, below.
+
 IMAP is plain text for now and must stay on the private network; TLS comes
 with the front door in step 3.
+
+**Thunderbird filters on the hub** (`store/mailhub_rules.py`, run by the
+store as `mailhub-rules serve`). Filters are edited where they always were,
+in Thunderbird's filter editor (with FiltaQuilla's conditions if wanted),
+and the hub runs them itself, so they apply to every message a user gets
+whatever its path. Admin UI, **Rules**: per user, *Follow* an account of the
+desktop's Thunderbird (its `msgFilterRules.dat` is copied in whenever it
+changes) or *Upload* one from any Thunderbird. The engine watches each
+user's INBOX (its Maildir directories, and every minute anyway) and runs
+the filters for incoming mail on each message that is new since it last
+looked, as Thunderbird does: in order; actions in a filter's order, Move
+to folder and Delete last; a move, a delete or Stop execution ends that
+message's filtering. Folder URIs (`imap://user@host/Some/Folder`) name the
+folder of the same path here, made and subscribed if missing. It acts
+through `doveadm` (move, copy, flags, keywords: JunkScore sets `$Junk` or
+`$NotJunk`), and notes each hit in `rules/<user>.log`, shown on the page.
+Conditions: Thunderbird's subject, from, to, cc, bcc, to or cc, all
+addresses (address or name, as Thunderbird matches them), body, custom
+headers, size, date, age, status, tag, junk status, attachments;
+FiltaQuilla's subject, header, body, subject-or-body and attachment-name
+regular expressions (`header:/pattern/flags`, case-insensitive unless the
+flags hold `c`, as FiltaQuilla's default), folder name and Bcc. What cannot
+run here (JavaScript actions, address-book conditions, and, for now, Reply
+and Forward) is listed on the page and by `mailhub-rules check FILE`; such a
+condition never matches. `mailhub-rules test USER [MAILBOX]` shows what the
+filters would do to the mail there without changing it, and `mailhub-rules
+apply USER [MAILBOX]` runs them on it (Thunderbird's Run Filters on Folder). A user without
+filters is never touched. A user pulled one way from a server
+(`direction = "pull"`) should not have filters here: the pull undoes what
+they do.
 
 Mail users are not Linux users. Names and password hashes live only in the
 `users` file; every Maildir is owned by one service account (vmail, uid 5000)
@@ -300,6 +334,17 @@ added to `admin.toml` with the rest of the file kept), short passwords
 refused, signed in at once, the mail login working, the key gone and the
 link dead after use (a used key cannot reset the password), no password in
 the log, and no key made when an admin exists.
+
+    bash test/run-rules.sh        # Thunderbird filters on the hub
+
+First without containers, on made-up filters as Thunderbird writes them:
+quoted values with commas and parentheses, FiltaQuilla's header and subject
+regular expressions (case-insensitive, `Re:` taken off), address matching
+(negative tests hold for every address), size, custom headers, disabled and
+manual-only filters, and the order of actions (move last, Stop execution).
+Then in a store: delivered mail moved, copied, marked read, as junk and
+flagged at once; mail from before the filters left alone; the user's log;
+`check`, `test` (nothing changed) and `apply`.
 
     bash test/run-desktop.sh      # Thunderbird over Xpra/ssh
 

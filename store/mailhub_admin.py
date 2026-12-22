@@ -70,6 +70,8 @@ SECRETS = os.environ.get("MAILHUB_SECRETS", "/var/lib/mailhub/secrets")
 # the desktop's home (read-only), for importing Thunderbird's account settings
 RELAY_HUB_HOST = "store"            # the hub's IMAP as the desktop sees it
 DESKTOP_HOME = os.environ.get("MAILHUB_DESKTOP_HOME", "/var/lib/mailhub/desktop-home")
+RULES_ENGINE = os.environ.get("MAILHUB_RULES_ENGINE", "/usr/local/bin/mailhub-rules")
+RULES_SYNC_SECONDS = 10
 MAX_UPLOAD = 4 * 1024 * 1024
 # Google sign-in (OAuth 2.0 for installed apps, loopback redirect, PKCE).
 # The client is the admin's own (Google Cloud console, "Desktop app");
@@ -280,6 +282,55 @@ class Site:
         os.makedirs(os.path.dirname(self.relay_path()), exist_ok=True)
         with self.lock():
             self.write_atomic(self.relay_path(), text)
+
+    # --- the users' Thunderbird filters (run by the store: mailhub-rules)
+    def rules_dir(self):
+        return os.path.join(self.root, "rules")
+
+    def rules_path(self, user):
+        return os.path.join(self.rules_dir(), f"{user}.dat")
+
+    def rules_sources(self):
+        """{user: {"kind": "desktop", "profile", "server", "label"} or {"kind": "upload", "name"}}"""
+        try:
+            with open(os.path.join(self.rules_dir(), "sources.toml"), "rb") as f:
+                src = tomllib.load(f).get("source", {})
+        except (FileNotFoundError, tomllib.TOMLDecodeError):
+            return {}
+        return {u: v for u, v in src.items() if isinstance(v, dict)}
+
+    def save_rules_source(self, user, source):
+        """source None: the user's filters are removed."""
+        with self.lock():
+            srcs = self.rules_sources()
+            if source is None:
+                srcs.pop(user, None)
+                try:
+                    os.unlink(self.rules_path(user))
+                except FileNotFoundError:
+                    pass
+            else:
+                srcs[user] = source
+            text = "# The users' filters (written by mailhub-admin: Rules)\n"
+            for u in sorted(srcs):
+                text += f"\n[source.{toml_value(u)}]\n" + "".join(
+                    f"{k} = {toml_value(v)}\n" for k, v in srcs[u].items() if isinstance(v, (str, int)))
+            os.makedirs(self.rules_dir(), exist_ok=True)
+            os.chmod(self.rules_dir(), 0o755)
+            self.write_atomic(os.path.join(self.rules_dir(), "sources.toml"), text)
+
+    def write_rules(self, user, data):
+        """The user's msgFilterRules.dat, if it changed. True if written."""
+        path = self.rules_path(user)
+        try:
+            with open(path, "rb") as f:
+                if f.read() == data:
+                    return False
+        except FileNotFoundError:
+            pass
+        os.makedirs(self.rules_dir(), exist_ok=True)
+        self.write_atomic(path, data)
+        return True
 
     def remove_google(self):
         with self.lock():
@@ -708,6 +759,102 @@ def parse_tb_prefs(text):
     return out
 
 
+def tb_prefs_dict(text):
+    prefs = {}
+    for line in text.splitlines():
+        m = PREF_RE.match(line)
+        if m:
+            try:
+                prefs[m.group(1)] = json.loads(m.group(2))
+            except ValueError:
+                pass
+    return prefs
+
+
+def tb_filter_file(profile_dir, prefs, key):
+    """Where Thunderbird keeps the filters of one of its accounts."""
+    rel = prefs.get(f"mail.server.{key}.directory-rel")
+    if isinstance(rel, str) and rel.startswith("[ProfD]"):
+        d = os.path.join(profile_dir, rel[len("[ProfD]"):])
+    else:
+        d = prefs.get(f"mail.server.{key}.directory") or ""
+        if not isinstance(d, str) or not d.startswith(DESKTOP_HOME):
+            # an absolute path from another machine: the usual place in this profile
+            kind = "ImapMail" if prefs.get(f"mail.server.{key}.type") == "imap" else "Mail"
+            d = os.path.join(profile_dir, kind, str(prefs.get(f"mail.server.{key}.hostname", key)))
+    path = os.path.realpath(os.path.join(d, "msgFilterRules.dat"))
+    return path if path.startswith(os.path.realpath(profile_dir) + os.sep) else None
+
+
+_rules_engine = None
+
+
+def rules_engine():
+    """store/mailhub_rules.py (installed as mailhub-rules), for its reports; None if missing."""
+    global _rules_engine
+    if _rules_engine is None:
+        try:
+            import importlib.machinery
+            import importlib.util
+            loader = importlib.machinery.SourceFileLoader("mailhub_rules", RULES_ENGINE)
+            mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("mailhub_rules", loader))
+            loader.exec_module(mod)
+            _rules_engine = mod
+        except Exception as e:
+            log.info("cannot read the rules engine %s: %s", RULES_ENGINE, e)
+            _rules_engine = False
+    return _rules_engine or None
+
+
+def desktop_filter_sources():
+    """{(profile, server key): (label, filter file path)} for the desktop's Thunderbird accounts."""
+    out = {}
+    for pj in sorted(glob.glob(os.path.join(DESKTOP_HOME, ".thunderbird", "*", "prefs.js"))):
+        profile_dir = os.path.dirname(pj)
+        try:
+            with open(pj, encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+        except OSError:
+            continue
+        prefs = tb_prefs_dict(text)
+        for sv in parse_tb_prefs(text):
+            path = tb_filter_file(profile_dir, prefs, sv["key"])
+            if path:
+                label = f"{sv['label'] or sv['email'] or sv['host']} ({sv['username']} @ {sv['host']})"
+                out[(os.path.basename(profile_dir), sv["key"])] = (label, path)
+    return out
+
+
+def sync_rules(site):
+    """Copy the filters of the desktop accounts the users follow, when they change."""
+    sources = desktop_filter_sources()
+    for user, src in site.rules_sources().items():
+        if src.get("kind") != "desktop":
+            continue
+        found = sources.get((src.get("profile"), src.get("server")))
+        if not found:
+            continue
+        try:
+            with open(found[1], "rb") as f:
+                data = f.read()
+        except FileNotFoundError:
+            data = b""
+        except OSError as e:
+            log.info("cannot read %s: %s", found[1], e)
+            continue
+        if site.write_rules(user, data):
+            log.info("rules: %s's filters copied from the desktop's %s", user, found[0])
+
+
+def rules_sync_loop(site):
+    while True:
+        try:
+            sync_rules(site)
+        except Exception as e:                 # keep going: the next round may work
+            log.info("rules sync: %r", e)
+        time.sleep(RULES_SYNC_SECONDS)
+
+
 def account_name_for(s, taken):
     """A free account name from the Thunderbird label, address or host."""
     base = s.get("email") or s.get("label") or s["host"]
@@ -853,7 +1000,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         nav = ""
         if sess:
             nav = "".join(f'<a href="{h}"{" class=on" if active == h else ""}>{t}</a>'
-                          for h, t in (("/users", "Users"), ("/accounts", "Accounts"), ("/keys", "Desktop keys"),
+                          for h, t in (("/users", "Users"), ("/accounts", "Accounts"), ("/rules", "Rules"), ("/keys", "Desktop keys"),
                                        ("/password", "Password")))
             nav += (f'<form method=post action="/logout" class=inline>'
                     f'<input type=hidden name=csrf value="{esc(sess["csrf"])}">'
@@ -946,6 +1093,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.keys_page(sess)
         if path == "/relay":
             return self.relay_page(sess, self.msg_from_query())
+        if path == "/rules":
+            return self.rules_page(sess, self.msg_from_query())
         self.send(404, "not found", "text/plain")
 
     def do_POST(self):
@@ -953,7 +1102,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not self.same_origin():
             return self.send(403, "cross-site request refused", "text/plain")
         try:
-            f = self.multipart() if path == "/accounts/import" else self.form()
+            f = self.multipart() if path in ("/accounts/import", "/rules/upload") else self.form()
         except ValueError as e:
             return self.send(413, str(e), "text/plain")
         if path == "/login":
@@ -984,6 +1133,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                   "/accounts/google/save": lambda: self.google_save(f),
                   "/accounts/google/remove": lambda: self.google_remove(f),
                   "/relay/save": lambda: self.relay_save(f, sess),
+                  "/rules/follow": lambda: self.rules_follow(f),
+                  "/rules/upload": lambda: self.rules_upload(f),
+                  "/rules/remove": lambda: self.rules_remove(f),
                   "/keys/add": lambda: self.key_add(f),
                   "/keys/delete": lambda: self.key_delete(f)}
         if path not in routes:
@@ -1478,6 +1630,121 @@ Thunderbird receiving it. Thunderbird must be running in the desktop for mail to
         log.info("relay: %s", ", ".join(f"{r['label']} -> {r['deliver']}" for r in relays) or "off")
         self.flash("/relay", "ok", "Saved." + ("" if relays else " Nothing is relayed."))
 
+    # --- the users' filters
+    def rules_page(self, sess, msg=None):
+        site = self.app.site
+        csrf = esc(sess["csrf"])
+        R = rules_engine()
+        sources = desktop_filter_sources()
+        srcs = site.rules_sources()
+        sections = ""
+        for user in site.users():
+            src = srcs.get(user, {})
+            path = site.rules_path(user)
+            if src.get("kind") == "desktop":
+                lab = sources.get((src.get("profile"), src.get("server")), (src.get("label", "?"),))[0]
+                where = f"followed from the desktop's Thunderbird: {esc(lab)}"
+            elif src.get("kind") == "upload":
+                where = f"uploaded ({esc(src.get('name', 'msgFilterRules.dat'))}, {esc(src.get('when', ''))})"
+            else:
+                where = "none"
+            report = ""
+            if os.path.exists(path) and R:
+                try:
+                    with open(path, encoding="utf-8", errors="replace") as fh:
+                        filters = R.parse_filters(fh.read())
+                    active = sum(1 for x in filters if x.enabled and x.incoming)
+                    probs = [(x.name, pr) for x in filters if x.enabled and x.incoming for pr in x.problems]
+                    report = f"<p>{len(filters)} filters, {active} of them run on new mail.</p>"
+                    if probs:
+                        report += (f"<details><summary>{len(probs)} cannot run here</summary><ul>"
+                                   + "".join(f"<li><b>{esc(n)}</b>: {esc(pr)}</li>" for n, pr in probs)
+                                   + "</ul></details>")
+                except OSError as e:
+                    report = f"<p class=err>Cannot read the filters: {esc(e)}</p>"
+            try:
+                with open(os.path.join(site.rules_dir(), f"{user}.log"), encoding="utf-8", errors="replace") as fh:
+                    recent = fh.read().splitlines()[-8:]
+            except OSError:
+                recent = []
+            if recent:
+                report += "<p class=muted>Last done:</p><pre>" + esc("\n".join(recent)) + "</pre>"
+            opts = "<option value=''>choose an account</option>" + "".join(
+                f"<option value='{esc(p)}/{esc(k)}'{' selected' if (p, k) == (src.get('profile'), src.get('server')) else ''}>"
+                f"{esc(lab)}</option>" for (p, k), (lab, _) in sources.items())
+            follow = (f'''<form method=post action="/rules/follow" class=inline><input type=hidden name=csrf value="{csrf}">
+<input type=hidden name=user value="{esc(user)}"><select name=src>{opts}</select> <button>Follow</button></form>'''
+                      if sources else "<span class=muted>No Thunderbird account in the desktop.</span>")
+            upload = f'''<form method=post action="/rules/upload" enctype="multipart/form-data" class=inline>
+<input type=hidden name=csrf value="{csrf}"><input type=hidden name=user value="{esc(user)}">
+<input type=file name=rules accept=".dat" required> <button>Upload</button></form>'''
+            remove = (f'''<form method=post action="/rules/remove" class=inline><input type=hidden name=csrf value="{csrf}">
+<input type=hidden name=user value="{esc(user)}"> <label class=inline><input type=checkbox name=confirm value=yes> sure</label>
+<button>No filters</button></form>''' if src or os.path.exists(path) else "")
+            sections += (f"<h2>{esc(user)}</h2><p>Filters: {where}</p>{report}"
+                         f"<p>From a desktop account: {follow}</p><p>Or a file: {upload}</p><p>{remove}</p>")
+        body = f"""<h1>Rules</h1>
+<p>Each user's Thunderbird message filters run here, on every new message in the user's Inbox, as
+Thunderbird runs them: in order, those for incoming mail; Move to folder ends a message's filtering, as does
+Stop execution. FiltaQuilla's conditions work (regular expressions on the subject, headers, body and
+attachment names). Folders named in the filters are the folders of the same name here, made if missing.</p>
+<p class=muted>Edit the filters in Thunderbird (Tools → Message Filters), in the desktop or elsewhere. <b>Follow</b>
+keeps a user's filters in step with an account in the desktop's Thunderbird (checked every few seconds);
+<b>Upload</b> takes a copy of a <code>msgFilterRules.dat</code> from any Thunderbird (it is in the account's folder
+in the profile, e.g. <code>ImapMail/mail.example.com/</code>). Filters already there run on new mail only.
+Reply and Forward actions are not run yet.</p>
+{sections or '<p class=muted>No users yet.</p>'}"""
+        self.page("Rules", body, sess, "/rules", msg)
+
+    def _rules_user(self, f):
+        user = f.get("user", "")
+        if user not in self.app.site.users():
+            raise ValueError("that user is not known; reload the page")
+        return user
+
+    def rules_follow(self, f):
+        try:
+            user = self._rules_user(f)
+            profile, _, key = f.get("src", "").rpartition("/")
+            found = desktop_filter_sources().get((profile, key))
+            if not found:
+                raise ValueError("choose one of the desktop's Thunderbird accounts")
+            self.app.site.save_rules_source(user, {"kind": "desktop", "profile": profile, "server": key,
+                                                   "label": found[0]})
+            sync_rules(self.app.site)
+        except (ValueError, OSError) as e:
+            return self.flash("/rules", "err", str(e))
+        log.info("rules: %s follows the desktop's %s", user, found[0])
+        self.flash("/rules", "ok", f"{user}'s filters now follow {found[0]}.")
+
+    def rules_upload(self, f):
+        try:
+            user = self._rules_user(f)
+            data = f.get("rules")
+            if not isinstance(data, bytes) or not data.strip():
+                raise ValueError("choose a msgFilterRules.dat to upload")
+            R = rules_engine()
+            if R and not R.parse_filters(data.decode("utf-8", "replace")):
+                raise ValueError("no filters in that file: is it Thunderbird's msgFilterRules.dat?")
+            self.app.site.save_rules_source(user, {"kind": "upload", "name": "msgFilterRules.dat",
+                                                   "when": time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())})
+            self.app.site.write_rules(user, data)
+        except (ValueError, OSError) as e:
+            return self.flash("/rules", "err", str(e))
+        log.info("rules: filters uploaded for %s", user)
+        self.flash("/rules", "ok", f"{user}'s filters uploaded; they run on new mail from now on.")
+
+    def rules_remove(self, f):
+        try:
+            user = self._rules_user(f)
+            if f.get("confirm") != "yes":
+                raise ValueError("tick 'sure' to remove the filters")
+            self.app.site.save_rules_source(user, None)
+        except (ValueError, OSError) as e:
+            return self.flash("/rules", "err", str(e))
+        log.info("rules: filters removed for %s", user)
+        self.flash("/rules", "ok", f"{user} has no filters now.")
+
     def desktop_profiles(self):
         """[(label, prefs.js path)] for the Thunderbird profiles in the desktop."""
         out = []
@@ -1890,6 +2157,7 @@ def main():
         log.info("no admin can sign in yet: set one up at /setup?token=%s", site.setup_token())
     else:
         site.drop_setup_token()
+    threading.Thread(target=rules_sync_loop, args=(site,), daemon=True).start()
     srv.serve_forever()
 
 

@@ -85,6 +85,24 @@ user_pref("mail.server.server5.socketType", 2);
 user_pref("mail.server.server5.type", "imap");
 user_pref("mail.server.server5.userName", "kc");
 PREFS
+# the filters of server1 (Thunderbird's default place: no directory-rel), for the Rules page
+mkdir -p "$T/dhome/.thunderbird/abc.default/ImapMail/mail.example.org"
+cat > "$T/dhome/.thunderbird/abc.default/ImapMail/mail.example.org/msgFilterRules.dat" <<'RULES'
+version="9"
+logging="no"
+name="Lists"
+enabled="yes"
+type="17"
+action="Move to folder"
+actionValue="imap://me%40example.org@mail.example.org/Lists"
+condition="OR (to,contains,list@example.org)"
+name="Address book"
+enabled="yes"
+type="17"
+action="JunkScore"
+actionValue="0"
+condition="AND (cardbook#searchFrom,is in ab,allAddressBooks)"
+RULES
 chmod -R a+rX "$T/dhome"
 podman run -d --name $P-admin --network $NET -v "$T/hub:/etc/mailhub:z" \
   -v "$T/dhome:/var/lib/mailhub/desktop-home:ro,z" \
@@ -356,6 +374,51 @@ s, _, d = w.post("/relay/save", {"n": "4", "s1": "abc.default/server2", "d1": "n
 ok("not known" in d, "an unknown user is refused")
 s, _, d = w.post("/relay/save", {"n": "4"})
 ok("Nothing is relayed." in d and "[[relay]]" not in open(rp).read(), "all off: nothing relayed")
+
+# --- the users' filters (Rules)
+s, _, d = w.req("GET", "/rules")
+ok(s == 200 and "<h2>sim</h2>" in d and "value='abc.default/server1'" in d and "Filters: none" in d,
+   "the Rules page lists the users and the desktop's Thunderbird accounts")
+s, _, d = w.post("/rules/follow", {"user": "sim", "src": "abc.default/server1"})
+dfile = os.path.join(T, "dhome", ".thunderbird", "abc.default", "ImapMail", "mail.example.org", "msgFilterRules.dat")
+hfile = os.path.join(T, "hub", "rules", "sim.dat")
+ok("now follow" in d and os.path.exists(hfile) and open(hfile, "rb").read() == open(dfile, "rb").read(),
+   "Follow copies the account's filters for the user at once")
+ok("followed from the desktop" in d and "2 filters, 2 of them run on new mail" in d and "1 cannot run here" in d
+   and "cardbook" in d, "the page says what the filters hold and what cannot run here")
+with open(dfile, "a") as fh:
+    fh.write('name="More"\nenabled="yes"\ntype="17"\naction="Mark read"\ncondition="ALL"\n')
+for _ in range(30):
+    if b'name="More"' in open(hfile, "rb").read():
+        break
+    time.sleep(1)
+ok(b'name="More"' in open(hfile, "rb").read(), "a change in Thunderbird is copied in within seconds")
+with open(os.path.join(T, "hub", "rules", "sim.log"), "w") as fh:
+    fh.write("2026-12-22T10:00:00Z uid 7 'hi': Lists -> move to Lists\n")
+s, _, d = w.req("GET", "/rules")
+ok("Last done" in d and "move to Lists" in d, "what the filters did is shown")
+def upload_rules(user, data):
+    b = "----mhrules"
+    body = (f"--{b}\r\nContent-Disposition: form-data; name=\"csrf\"\r\n\r\n{w.csrf()}\r\n"
+            f"--{b}\r\nContent-Disposition: form-data; name=\"user\"\r\n\r\n{user}\r\n"
+            f"--{b}\r\nContent-Disposition: form-data; name=\"rules\"; filename=\"msgFilterRules.dat\"\r\n"
+            f"Content-Type: application/octet-stream\r\n\r\n").encode() + data + f"\r\n--{b}--\r\n".encode()
+    s, loc, _ = w.req("POST", "/rules/upload", None, {"Content-Type": f"multipart/form-data; boundary={b}",
+                      "Content-Length": str(len(body)), "Origin": "http://127.0.0.1:10180"}, body)
+    return w.req("GET", loc) if loc else (s, loc, "")
+s, _, d = upload_rules("sim", b'version="9"\nname="Up"\nenabled="yes"\ntype="17"\naction="Mark read"\ncondition="ALL"\n')
+ok("uploaded; they run on new mail" in d and b'name="Up"' in open(hfile, "rb").read() and "uploaded (" in d,
+   "a msgFilterRules.dat is uploaded for a user")
+time.sleep(12)
+ok(b'name="Up"' in open(hfile, "rb").read(), "an uploaded file is not replaced from the desktop")
+s, _, d = upload_rules("sim", b"not filters at all")
+ok("no filters in that file" in d and b'name="Up"' in open(hfile, "rb").read(), "a file without filters is refused")
+s, _, d = upload_rules("nobody", b'name="x"\n')
+ok("not known" in d, "an unknown user is refused")
+s, _, d = w.post("/rules/remove", {"user": "sim"})
+ok("sure" in d and os.path.exists(hfile), "removing needs sure")
+s, _, d = w.post("/rules/remove", {"user": "sim", "confirm": "yes"})
+ok("no filters now" in d and not os.path.exists(hfile) and "Filters: none" in d, "the user's filters removed")
 
 s, _, _ = w.post("/logout", {})
 s, loc, _ = w.req("GET", "/users")

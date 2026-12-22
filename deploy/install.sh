@@ -91,6 +91,7 @@ fi
 mkdir -p "$SITE/accounts.d"
 mkdir -p -m 700 "$SITE/setup"; rm -f "$SITE/.setup-token"   # (older installs kept the key there)
 mkdir -p "$SITE/relay"; chmod 755 "$SITE/relay"   # the Thunderbird relay settings (admin UI)
+mkdir -p "$SITE/rules"; chmod 755 "$SITE/rules"   # the users' Thunderbird filters (admin UI: Rules)
 [ -f "$SITE/admin.toml" ] || cat > "$SITE/admin.toml" <<'EOF'
 # Mail users who may sign in to the admin web interface, with their mail
 # password. The first one is set up in the browser, with the link
