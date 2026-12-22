@@ -1,0 +1,133 @@
+#!/bin/bash
+# Send test: a message put in the hub's send queue (the spool) is sent by
+# the desktop's Thunderbird, through the Mail hub sender add-on, from the
+# account relayed to the hub user, to a test SMTP server (test/smtpsink.py).
+# Everything is removed afterwards (KEEP=1 leaves it running).
+set -u
+HERE=$(cd "$(dirname "$0")/.." && pwd)
+NET=mailhub-send
+P=mhs
+KEEP=${KEEP:-0}
+fail=0
+ok()  { echo "PASS  $*"; }
+bad() { echo "FAIL  $*"; fail=1; }
+
+cleanup() {
+  podman rm -f -t 2 $P-desktop $P-sink >/dev/null 2>&1
+  podman volume rm -f $P-home $P-spool >/dev/null 2>&1
+  podman network rm -f $NET >/dev/null 2>&1
+  [ -n "${T:-}" ] && rm -rf "$T"
+}
+
+echo "== build"
+podman build -q -t localhost/mailhub-store:dev "$HERE/store" >/dev/null || exit 1
+podman build -q -t localhost/mailhub-desktop:dev "$HERE/desktop" >/dev/null || exit 1
+cleanup
+T=$(mktemp -d); chmod 755 "$T"
+[ "$KEEP" = 1 ] || trap cleanup EXIT
+mkdir -p "$T/keys" "$T/setup" "$T/relay" "$T/sink"; chmod 777 "$T/sink"; : > "$T/keys/authorized_keys"
+
+podman network create $NET >/dev/null
+podman run -d --name $P-sink --network $NET --network-alias sink -v "$T/sink:/out:z" \
+  -v "$HERE/test/smtpsink.py:/sink.py:ro,z" --entrypoint python3 localhost/mailhub-store:dev /sink.py /out 2525 >/dev/null
+
+podman run -d --name $P-desktop --network $NET -v "$T/keys:/etc/mailhub-ssh:ro,z" -v "$T/setup:/etc/mailhub-setup:ro,z" \
+  -v "$T/relay:/etc/mailhub-relay:ro,z" -v $P-home:/home/tb -v $P-spool:/var/spool/mailhub \
+  localhost/mailhub-desktop:dev >/dev/null
+
+wait_for() { # timeout cmd...
+  local end=$(( $(date +%s) + $1 )); shift
+  while [ "$(date +%s)" -le $end ]; do "$@" >/dev/null 2>&1 && return 0; sleep 1; done; return 1
+}
+dx() { podman exec -i $P-desktop "$@"; }
+
+# Thunderbird makes its profile at the first start; then (held, as the relay
+# does it) it is given one account whose mail goes out through the sink
+profile() { dx sh -c 'ls -d /home/tb/.thunderbird/*.default-default | head -1'; }
+wait_for 60 dx sh -c 'ls /home/tb/.thunderbird/*.default-default/prefs.js' || bad "Thunderbird made no profile"
+PROF=$(profile)
+dx sh -c "install -o tb -m 600 /dev/null /run/user/1000/mailhub-tb-hold; pkill -u tb -f '^/usr/lib/thunderbird/thunderbird'; sleep 3; pkill -9 -u tb -f '^/usr/lib/thunderbird/thunderbird'; true"
+sleep 2
+dx sh -c "cat >> $PROF/prefs.js" <<'PREFS'
+user_pref("mail.accountmanager.accounts", "account1,account2");
+user_pref("mail.accountmanager.defaultaccount", "account1");
+user_pref("mail.accountmanager.localfoldersserver", "server2");
+user_pref("mail.account.account1.server", "server1");
+user_pref("mail.account.account2.server", "server2");
+user_pref("mail.server.server1.type", "pop3");
+user_pref("mail.server.server1.hostname", "sink");
+user_pref("mail.server.server1.port", 1110);
+user_pref("mail.server.server1.userName", "me");
+user_pref("mail.server.server1.name", "me@example.org");
+user_pref("mail.server.server1.login_at_startup", false);
+user_pref("mail.server.server1.check_new_mail", false);
+user_pref("mail.server.server1.directory-rel", "[ProfD]Mail/sink");
+user_pref("mail.server.server2.type", "none");
+user_pref("mail.server.server2.hostname", "Local Folders");
+user_pref("mail.server.server2.userName", "nobody");
+user_pref("mail.server.server2.name", "Local Folders");
+user_pref("mail.server.server2.directory-rel", "[ProfD]Mail/Local Folders");
+user_pref("mail.identity.id1.useremail", "me@example.org");
+user_pref("mail.identity.id1.fullName", "Test Me");
+user_pref("mail.identity.id1.smtpServer", "smtp1");
+user_pref("mail.identity.id1.valid", true);
+user_pref("mail.identity.id2.useremail", "other@example.org");
+user_pref("mail.identity.id2.smtpServer", "smtp1");
+user_pref("mail.identity.id2.valid", true);
+user_pref("mail.account.account1.identities", "id1,id2");
+user_pref("mail.smtpservers", "smtp1");
+user_pref("mail.smtp.defaultserver", "smtp1");
+user_pref("mail.smtpserver.smtp1.hostname", "sink");
+user_pref("mail.smtpserver.smtp1.port", 2525);
+user_pref("mail.smtpserver.smtp1.authMethod", 1);
+user_pref("mail.smtpserver.smtp1.try_ssl", 0);
+user_pref("mail.smtpserver.smtp1.type", "smtp");
+user_pref("mail.smtpserver.smtp1.username", "");
+user_pref("mail.shell.checkDefaultClient", false);
+user_pref("mail.provider.enabled", false);
+user_pref("mailnews.start_page.enabled", false);
+user_pref("mail.rights.version", 1);
+PREFS
+printf '{"watch":[{"profile":"%s","server":"server1","label":"me","dir":"%s/Mail/sink","deliver":"simguru"}]}\n' \
+  "$(basename "$PROF")" "$PROF" | dx sh -c 'cat > /home/tb/.mailhub-watch.json; chown tb /home/tb/.mailhub-watch.json'
+dx rm -f /run/user/1000/mailhub-tb-hold
+polled() { dx python3 -c 'import json,sys; sys.exit(0 if json.load(open("/var/spool/mailhub/status/tbsend.json")).get("addon_polled") else 1)'; }
+wait_for 90 polled && ok "the Mail hub sender add-on is loaded and asks for work" \
+  || bad "add-on not polling: $(dx cat /var/spool/mailhub/status/tbsend.json 2>&1) $(dx ls /home/tb/.thunderbird/sendtest.default/extensions 2>&1) $(podman logs $P-desktop 2>&1 | tail -5)"
+dx grep -q 'user_pref("xpinstall.signatures.required", false)' $PROF/user.js && ok "the profile's user.js allows the add-on" || bad "user.js"
+
+code=$(dx python3 -c 'import urllib.request
+try: print(urllib.request.urlopen("http://127.0.0.1:8095/next").status)
+except Exception as e: print(getattr(e,"code",e))')
+[ "$code" = 403 ] && ok "the queue refuses requests that do not come from the add-on" || bad "queue without the header: $code"
+
+job() { # name json
+  dx sh -c "cat > /var/spool/mailhub/send/$1.tmp && mv /var/spool/mailhub/send/$1.tmp /var/spool/mailhub/send/$1.json"
+}
+echo '{"id":"t1","user":"simguru","to":["friend@example.com"],"subject":"Hello from the hub","body":"Line one\nLine two\n"}' | job t1
+sent() { dx test -f /var/spool/mailhub/send/sent/$1.json; }
+wait_for 60 sent t1 && ok "a queued message is reported sent" \
+  || bad "not sent: $(dx sh -c 'ls -R /var/spool/mailhub/send; cat /var/spool/mailhub/send/failed/*.json' 2>&1)"
+m=$T/sink/1.eml
+if [ -f "$m" ] && grep -qi '^To: friend@example.com' "$m" && grep -q '^Subject: Hello from the hub' "$m" \
+   && grep -q '^From: Test Me <me@example.org>' "$m" && grep -q 'Line two' "$m"; then
+  ok "Thunderbird sent it, from the relayed account's identity"
+else
+  bad "message at the sink: $(cat "$m" 2>&1 | head -20)"
+fi
+grep -qx 'friend@example.com\|<friend@example.com>' <(sed -n 2p "$T/sink/1.env") && ok "to the right recipient" || bad "envelope: $(cat "$T/sink/1.env" 2>&1)"
+
+echo '{"id":"t2","user":"simguru","from":"other@example.org","to":["x@example.com"],"subject":"Second","body":"b"}' | job t2
+wait_for 60 sent t2 && grep -q '^From: other@example.org' "$T/sink/2.eml" 2>/dev/null \
+  && ok "\"from\" picks the account's identity with that address" || bad "from identity: $(cat "$T/sink/2.eml" 2>&1 | head -5)"
+
+echo '{"id":"t3","user":"nobody","to":["x@example.com"],"subject":"Nope","body":"b"}' | job t3
+failed() { dx test -f /var/spool/mailhub/send/failed/$1.json; }
+wait_for 30 failed t3 && dx grep -q 'no Thunderbird account is relayed' /var/spool/mailhub/send/failed/t3.json \
+  && ok "a message for a user with no relayed account fails, with the reason" || bad "t3: $(dx ls -R /var/spool/mailhub/send 2>&1)"
+[ ! -f "$T/sink/3.eml" ] && ok "and nothing more was sent" || bad "an extra message was sent"
+dx python3 -c 'import json,sys; s=json.load(open("/var/spool/mailhub/status/tbsend.json")); sys.exit(0 if s["sent"]==2 and s["failed"]==1 else 1)' \
+  && ok "the status counts 2 sent, 1 failed" || bad "status: $(dx cat /var/spool/mailhub/status/tbsend.json)"
+
+[ $fail = 0 ] && echo "ALL PASS" || { echo "SOME FAILED"; podman logs $P-desktop 2>&1 | tail -15; }
+exit $fail

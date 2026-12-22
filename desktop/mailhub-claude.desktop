@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Claude sign-in
+Comment=Sign Claude Code in (your Claude subscription) for the mail agent
+Exec=xterm -T "Claude sign-in" -geometry 100x30 -e mailhub-claude-login
+Icon=utilities-terminal
+Categories=Network;Email;

@@ -104,8 +104,9 @@ actionValue="0"
 condition="AND (cardbook#searchFrom,is in ab,allAddressBooks)"
 RULES
 chmod -R a+rX "$T/dhome"
+mkdir -p "$T/spool/status" "$T/spool/drafts" "$T/spool/send"
 podman run -d --name $P-admin --network $NET -v "$T/hub:/etc/mailhub:z" \
-  -v "$T/dhome:/var/lib/mailhub/desktop-home:ro,z" \
+  -v "$T/dhome:/var/lib/mailhub/desktop-home:ro,z" -v "$T/spool:/var/spool/mailhub:z" \
   -v $P-secrets:/var/lib/mailhub/secrets -p 127.0.0.1:10180:8080 localhost/mailhub-store:dev admin >/dev/null
 podman run -d --name $P-fetch --network $NET -v "$T/hub:/etc/mailhub:ro,z" -v $P-state:/state:U \
   -v $P-secrets:/var/lib/mailhub/secrets:ro localhost/mailhub-fetch:dev >/dev/null
@@ -119,7 +120,7 @@ up_msg a1 "waiting before the account exists"
 export P T
 
 python3 - <<'PY'
-import html, http.client, os, re, subprocess, sys, time, urllib.parse, imaplib
+import html, http.client, json, os, re, subprocess, sys, time, urllib.parse, imaplib
 P, T = os.environ["P"], os.environ["T"]
 fail = 0
 def ok(c, what):
@@ -419,6 +420,64 @@ s, _, d = w.post("/rules/remove", {"user": "sim"})
 ok("sure" in d and os.path.exists(hfile), "removing needs sure")
 s, _, d = w.post("/rules/remove", {"user": "sim", "confirm": "yes"})
 ok("no filters now" in d and not os.path.exists(hfile) and "Filters: none" in d, "the user's filters removed")
+
+# --- the mail agent (Agent)
+SP = os.path.join(T, "spool")
+def put(path, obj):
+    with open(os.path.join(SP, *path.split("/")), "w") as fh:
+        json.dump(obj, fh)
+w.post("/relay/save", {"n": "4", "s1": "abc.default/server2", "d1": "sim"})
+s, _, d = w.req("GET", "/agent")
+ok(s == 200 and "has not reported on the agent" in d and 'value="me.test@gmail.com"' in d,
+   "the Agent page: no report from the desktop yet; the relayed account's address is suggested")
+s, _, d = w.post("/agent/save", {"user": "sim", "enabled": "yes", "instructions": "Answer for Sim.\r\nSign as Sim.",
+                                 "addresses": "me.test@gmail.com, Other@X.org", "hourly_limit": "5", "model": "sonnet"})
+cfg = json.load(open(os.path.join(T, "hub", "agent", "sim.json")))
+ok("The agent answers sim" in d and cfg == {"enabled": True, "instructions": "Answer for Sim.\nSign as Sim.",
+   "addresses": ["me.test@gmail.com", "other@x.org"], "hourly_limit": 5, "model": "sonnet"}, "the agent's settings are saved")
+s, _, d = w.post("/agent/save", {"user": "sim", "addresses": "not-an-address", "hourly_limit": "5", "model": "sonnet"})
+ok("not an address" in d and json.load(open(os.path.join(T, "hub", "agent", "sim.json")))["enabled"], "a bad address is refused")
+put("status/agent.json", {"signed_in": True, "auth": {"email": "owner@example.com", "subscriptionType": "max"},
+                          "version": "9.9.9 (Claude Code)", "answered": 2, "failed": 0, "queued": 0,
+                          "last": {"ok": True, "action": "reply", "reason": "a question", "when": "2026-12-22T10:00:00Z"}})
+put("status/tbsend.json", {"addon_polled": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "sent": 1, "failed": 0,
+                           "queued": 0, "last": None})
+s, _, d = w.req("GET", "/agent")
+ok("signed in as owner@example.com (max)" in d and "Thunderbird is sending" in d, "the page shows the desktop's reports")
+s, _, d = w.post("/agent/login", {})
+ok("sign-in window opens" in d and os.path.exists(os.path.join(SP, "status", "claude-login-request")),
+   "Sign in Claude asks the desktop for the sign-in window")
+draft = {"id": "sim-7-1", "user": "sim", "to": ["a@example.com"], "subject": "Re: Hello", "body": "Draft text",
+         "reply_to": "<h@x>", "reason": "needs you", "original": {"from": "A <a@example.com>", "subject": "Hello"}}
+put("drafts/sim-7-1.json", draft)
+put("drafts/sim-8-1.json", dict(draft, id="sim-8-1", subject="Re: Other"))
+s, _, d = w.req("GET", "/agent")
+ok("Re: Hello" in d and ">Draft text</textarea>" in d and "Re: Other" in d, "drafts waiting for approval are listed")
+s, _, d = w.post("/agent/draft", {"id": "sim-7-1", "op": "send", "body": "Edited text\r\n"})
+sent = json.load(open(os.path.join(SP, "send", "sim-7-1.json")))
+ok("Sent to Thunderbird" in d and sent["body"] == "Edited text" and sent["to"] == ["a@example.com"]
+   and not os.path.exists(os.path.join(SP, "drafts", "sim-7-1.json")), "an approved draft, as edited, goes to the send queue")
+s, _, d = w.post("/agent/draft", {"id": "sim-8-1", "op": "discard"})
+ok("Discarded" in d and not os.path.exists(os.path.join(SP, "drafts", "sim-8-1.json"))
+   and not os.path.exists(os.path.join(SP, "send", "sim-8-1.json")), "a discarded draft is gone, not sent")
+s, _, d = w.post("/agent/draft", {"id": "../x", "op": "send"})
+ok("unknown draft" in d, "a bad draft id is refused")
+lg = open(os.path.join(T, "hub", "rules", "sim.log")).read()
+ok("approved and sent to Thunderbird" in lg and "discarded" in lg, "approvals go in the user's log")
+rules = [{"name": "Invoices", "match": "all", "action": "no reply", "hits": 3,
+          "conditions": [{"field": "subject", "op": "contains", "value": "Invoice"}]},
+         {"name": "FAQ", "match": "all", "action": "canned reply", "reply_text": "See the FAQ.",
+          "conditions": [{"field": "subject", "op": "contains", "value": "how do I"}]}]
+with open(os.path.join(T, "hub", "rules", "sim.agent.json"), "w") as fh:
+    json.dump({"rules": rules}, fh)
+s, _, d = w.req("GET", "/agent")
+ok("Invoices" in d and "fixed reply" in d and "See the FAQ." in d, "the agent's rules are listed")
+s, _, d = w.post("/agent/rule-delete", {"user": "sim", "n": "0", "name": "Invoices"})
+left = json.load(open(os.path.join(T, "hub", "rules", "sim.agent.json")))["rules"]
+ok("deleted" in d and [r["name"] for r in left] == ["FAQ"], "an agent rule is deleted")
+s, _, d = w.post("/agent/rule-delete", {"user": "sim", "n": "0", "name": "Invoices"})
+ok("changed meanwhile" in d and len(json.load(open(os.path.join(T, "hub", "rules", "sim.agent.json")))["rules"]) == 1,
+   "a delete of a rule that moved is refused")
 
 s, _, _ = w.post("/logout", {})
 s, loc, _ = w.req("GET", "/users")

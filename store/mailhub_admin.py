@@ -70,6 +70,8 @@ SECRETS = os.environ.get("MAILHUB_SECRETS", "/var/lib/mailhub/secrets")
 # the desktop's home (read-only), for importing Thunderbird's account settings
 RELAY_HUB_HOST = "store"            # the hub's IMAP as the desktop sees it
 DESKTOP_HOME = os.environ.get("MAILHUB_DESKTOP_HOME", "/var/lib/mailhub/desktop-home")
+SPOOL = os.environ.get("MAILHUB_SPOOL", "/var/spool/mailhub")     # shared with the store and the desktop
+AGENT_MODELS = ("opus", "sonnet", "haiku")
 RULES_ENGINE = os.environ.get("MAILHUB_RULES_ENGINE", "/usr/local/bin/mailhub-rules")
 RULES_SYNC_SECONDS = 10
 MAX_UPLOAD = 4 * 1024 * 1024
@@ -282,6 +284,42 @@ class Site:
         os.makedirs(os.path.dirname(self.relay_path()), exist_ok=True)
         with self.lock():
             self.write_atomic(self.relay_path(), text)
+
+    # --- the mail agent (store: mailhub-rules; desktop: mailhub-agent)
+    def agent_dir(self):
+        return os.path.join(self.root, "agent")
+
+    def agent_cfg(self, user):
+        try:
+            with open(os.path.join(self.agent_dir(), f"{user}.json"), encoding="utf-8") as f:
+                c = json.load(f)
+            return c if isinstance(c, dict) else None
+        except (FileNotFoundError, ValueError):
+            return None
+
+    def save_agent_cfg(self, user, cfg):
+        os.makedirs(self.agent_dir(), exist_ok=True)
+        os.chmod(self.agent_dir(), 0o755)
+        with self.lock():
+            self.write_atomic(os.path.join(self.agent_dir(), f"{user}.json"),
+                              json.dumps(cfg, indent=1, ensure_ascii=False) + "\n")
+
+    def agent_rules(self, user):
+        try:
+            with open(os.path.join(self.rules_dir(), f"{user}.agent.json"), encoding="utf-8") as f:
+                r = json.load(f).get("rules", [])
+            return r if isinstance(r, list) else []
+        except (FileNotFoundError, ValueError, AttributeError):
+            return []
+
+    def save_agent_rules(self, user, rules):
+        with self.lock():
+            self.write_atomic(os.path.join(self.rules_dir(), f"{user}.agent.json"),
+                              json.dumps({"rules": rules}, indent=1, ensure_ascii=False) + "\n")
+
+    def rules_log(self, user, line):
+        with open(os.path.join(self.rules_dir(), f"{user}.log"), "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%dT%H:%M:%SZ ", time.gmtime()) + line + "\n")
 
     # --- the users' Thunderbird filters (run by the store: mailhub-rules)
     def rules_dir(self):
@@ -708,7 +746,7 @@ label{display:block;margin:.35em 0} label span{display:inline-block;width:11em}
 input[type=text],input[type=password],input[type=number],select{padding:.3em;width:18em}
 textarea{width:100%;box-sizing:border-box;font-family:monospace;padding:.3em}
 button{padding:.35em .9em;cursor:pointer} .inline{display:inline}
-.msg{padding:.6em .9em;border-radius:5px;margin:.8em 0} .ok{background:#e3f6e8} .err{background:#fde7e7}
+.msg{padding:.6em .9em;border-radius:5px;margin:.8em 0} .ok{background:#e3f6e8} .err{background:#fde7e7} .card{border:1px solid #ccc;border-radius:5px;padding:.2em .9em;margin:.8em 0}
 .muted{color:#6b7280;font-size:.9em} code{background:#eef1f5;padding:0 .25em}
 """
 
@@ -823,6 +861,52 @@ def desktop_filter_sources():
                 label = f"{sv['label'] or sv['email'] or sv['host']} ({sv['username']} @ {sv['host']})"
                 out[(os.path.basename(profile_dir), sv["key"])] = (label, path)
     return out
+
+
+def spool_json(*p):
+    try:
+        with open(os.path.join(SPOOL, *p), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def spool_write(path, obj):
+    tmp = f"{path}.tmp-{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=1, ensure_ascii=False)
+    os.chmod(tmp, 0o666)
+    os.replace(tmp, path)
+
+
+def relayed_addresses(site, user):
+    """The addresses of the desktop Thunderbird accounts relayed to a hub user."""
+    out = []
+    for r in site.relays():
+        if r.get("deliver") != user:
+            continue
+        try:
+            with open(os.path.join(DESKTOP_HOME, ".thunderbird", r.get("profile", ""), "prefs.js"),
+                      encoding="utf-8", errors="replace") as fh:
+                prefs = tb_prefs_dict(fh.read())
+        except OSError:
+            continue
+        accts = sorted(k.split(".")[2] for k in prefs if re.match(r"^mail\.account\.[^.]+\.server$", k))
+        for acct in accts:
+            if prefs.get(f"mail.account.{acct}.server") == r.get("server"):
+                for i in str(prefs.get(f"mail.account.{acct}.identities", "")).split(","):
+                    a = prefs.get(f"mail.identity.{i.strip()}.useremail")
+                    if isinstance(a, str) and "@" in a and a.lower() not in out:
+                        out.append(a.lower())
+    return out
+
+
+def ago(iso):
+    try:
+        t = time.mktime(time.strptime(iso, "%Y-%m-%dT%H:%M:%SZ")) - time.timezone
+    except (TypeError, ValueError):
+        return None
+    return time.time() - t
 
 
 def sync_rules(site):
@@ -1000,7 +1084,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         nav = ""
         if sess:
             nav = "".join(f'<a href="{h}"{" class=on" if active == h else ""}>{t}</a>'
-                          for h, t in (("/users", "Users"), ("/accounts", "Accounts"), ("/rules", "Rules"), ("/keys", "Desktop keys"),
+                          for h, t in (("/users", "Users"), ("/accounts", "Accounts"), ("/rules", "Rules"), ("/agent", "Agent"), ("/keys", "Desktop keys"),
                                        ("/password", "Password")))
             nav += (f'<form method=post action="/logout" class=inline>'
                     f'<input type=hidden name=csrf value="{esc(sess["csrf"])}">'
@@ -1095,6 +1179,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.relay_page(sess, self.msg_from_query())
         if path == "/rules":
             return self.rules_page(sess, self.msg_from_query())
+        if path == "/agent":
+            return self.agent_page(sess, self.msg_from_query())
         self.send(404, "not found", "text/plain")
 
     def do_POST(self):
@@ -1136,6 +1222,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                   "/rules/follow": lambda: self.rules_follow(f),
                   "/rules/upload": lambda: self.rules_upload(f),
                   "/rules/remove": lambda: self.rules_remove(f),
+                  "/agent/save": lambda: self.agent_save(f),
+                  "/agent/login": lambda: self.agent_login(),
+                  "/agent/draft": lambda: self.agent_draft(f),
+                  "/agent/rule-delete": lambda: self.agent_rule_delete(f),
                   "/keys/add": lambda: self.key_add(f),
                   "/keys/delete": lambda: self.key_delete(f)}
         if path not in routes:
@@ -1692,9 +1782,214 @@ attachment names). Folders named in the filters are the folders of the same name
 keeps a user's filters in step with an account in the desktop's Thunderbird (checked every few seconds);
 <b>Upload</b> takes a copy of a <code>msgFilterRules.dat</code> from any Thunderbird (it is in the account's folder
 in the profile, e.g. <code>ImapMail/mail.example.com/</code>). Filters already there run on new mail only.
-Reply and Forward actions are not run yet.</p>
+Thunderbird's own Reply and Forward actions are not run here; a filter that tags a message <b>Agent</b> hands it
+to the mail agent (see <a href="/agent">Agent</a>).</p>
 {sections or '<p class=muted>No users yet.</p>'}"""
         self.page("Rules", body, sess, "/rules", msg)
+
+    # --- the mail agent
+    def agent_page(self, sess, msg=None):
+        site = self.app.site
+        csrf = esc(sess["csrf"])
+        hidden = f'<input type=hidden name=csrf value="{csrf}">'
+        # Claude (the desktop's mailhub-agent)
+        st = spool_json("status", "agent.json")
+        if not st:
+            claude = ("<p class=err>The desktop has not reported on the agent: is the desktop running? "
+                      "(The agent runs there.)</p>")
+        else:
+            a = st.get("auth") or {}
+            who = " ".join(str(x) for x in (a.get("email"), a.get("subscriptionType") and f"({a['subscriptionType']})") if x)
+            if st.get("signed_in"):
+                claude = f"<p class=ok>Claude Code is signed in{(' as ' + esc(who)) if who else ''}.</p>"
+            else:
+                claude = ("<p class=err>Claude Code is not signed in"
+                          + (f": {esc(a.get('error'))}" if a.get("error") else "") + ". Messages for the agent wait"
+                          " until it is.</p>")
+            claude += (f"<p class=muted>{esc(st.get('version') or 'Claude Code')}; answered {st.get('answered', 0)},"
+                       f" failed {st.get('failed', 0)} since the desktop started; {st.get('queued', 0)} waiting.</p>")
+            last = st.get("last") or {}
+            if last:
+                claude += (f"<p class=muted>Last: {esc(last.get('when'))} "
+                           + (esc(f"{last.get('action')}: {last.get('reason') or ''}") if last.get("ok")
+                              else f"<span class=err>{esc(last.get('error'))}</span>") + "</p>")
+        claude += f'''<form method=post action="/agent/login">{hidden}<button>Sign in Claude</button>
+<span class=muted>opens the sign-in window in the Thunderbird desktop (attach to it with Xpra first), with
+your Claude subscription; Firefox there opens for the sign-in.</span></form>'''
+        # Thunderbird sending (the desktop's mailhub-tbsend + the add-on)
+        ts = spool_json("status", "tbsend.json")
+        if not ts:
+            sending = "<p class=err>The desktop has not reported on sending.</p>"
+        else:
+            age = ago(ts.get("addon_polled"))
+            if age is None:
+                sending = "<p class=err>Thunderbird's Mail hub sender add-on has not been heard from.</p>"
+            elif age > 120:
+                sending = (f"<p class=err>Thunderbird's Mail hub sender add-on was last heard from "
+                           f"{int(age // 60)} minutes ago: is Thunderbird running?</p>")
+            else:
+                sending = "<p class=ok>Thunderbird is sending (the Mail hub sender add-on is running).</p>"
+            sending += (f"<p class=muted>Sent {ts.get('sent', 0)}, failed {ts.get('failed', 0)} since the desktop started;"
+                        f" {ts.get('queued', 0)} waiting.</p>")
+            last = ts.get("last") or {}
+            if last:
+                sending += (f"<p class=muted>Last: {esc(last.get('when'))} {esc(', '.join(last.get('to') or []))} "
+                            f"{esc(last.get('subject'))}: " + ("sent" if last.get("ok") else
+                                                              f"<span class=err>{esc(last.get('error'))}</span>") + "</p>")
+        # drafts waiting for approval
+        drafts = []
+        for path in sorted(glob.glob(os.path.join(SPOOL, "drafts", "*.json")), key=os.path.getmtime):
+            d = spool_json("drafts", os.path.basename(path))
+            if isinstance(d, dict):
+                drafts.append(d)
+        dhtml = ""
+        for d in drafts:
+            o = d.get("original") or {}
+            dhtml += f'''<div class=card><form method=post action="/agent/draft">{hidden}
+<input type=hidden name=id value="{esc(d.get('id'))}">
+<p><b>{esc(d.get('user'))}</b>: to {esc(', '.join(d.get('to') or []))} — <b>{esc(d.get('subject'))}</b><br>
+<span class=muted>In reply to {esc(o.get('from'))}, {esc(o.get('date'))}. {esc(d.get('reason') or '')}</span></p>
+<textarea name=body rows=10 cols=90>{esc(d.get('body'))}</textarea><br>
+<button name=op value=send>Send</button> <button name=op value=discard>Discard</button></form></div>'''
+        # per user
+        sections = ""
+        for user in site.users():
+            cfg = site.agent_cfg(user) or {}
+            on = cfg.get("enabled", False) if cfg else False
+            addrs = cfg.get("addresses") or relayed_addresses(site, user)
+            model = cfg.get("model", "opus")
+            mopts = "".join(f"<option{' selected' if m == model else ''}>{m}</option>" for m in AGENT_MODELS)
+            rules = site.agent_rules(user)
+            rtable = ""
+            for i, r in enumerate(rules):
+                conds = f" {'or' if r.get('match') == 'any' else 'and'} ".join(
+                    f"{c.get('field')} {c.get('op')} “{c.get('value')}”" for c in r.get("conditions", []))
+                what = {"file": f"file in {r.get('folder')}", "canned reply": "fixed reply"}.get(r.get("action"), r.get("action"))
+                text = (f"<details><summary>reply text</summary><pre>{esc(r.get('reply_text'))}</pre></details>"
+                        if r.get("reply_text") else "")
+                rtable += (f"<tr><td>{esc(r.get('name'))}</td><td>{esc(conds)}</td><td>{esc(what)}{text}</td>"
+                           f"<td>{r.get('hits', 0)}</td><td class=muted>{esc(r.get('created', ''))}</td><td>"
+                           f'<form method=post action="/agent/rule-delete" class=inline>{hidden}'
+                           f'<input type=hidden name=user value="{esc(user)}"><input type=hidden name=n value="{i}">'
+                           f'<input type=hidden name=name value="{esc(r.get("name"))}"><button>Delete</button></form></td></tr>')
+            if rtable:
+                rtable = ("<table><tr><th>Rule</th><th>If</th><th>Then</th><th>Used</th><th>Added</th><th></th></tr>"
+                          + rtable + "</table>")
+            else:
+                rtable = "<p class=muted>The agent has added no rules yet.</p>"
+            try:
+                with open(os.path.join(site.rules_dir(), f"{user}.log"), encoding="utf-8", errors="replace") as fh:
+                    recent = [l for l in fh.read().splitlines() if "agent" in l][-10:]
+            except OSError:
+                recent = []
+            log_html = ("<p class=muted>Last done:</p><pre>" + esc("\n".join(recent)) + "</pre>") if recent else ""
+            sections += f'''<h2>{esc(user)}</h2>
+<form method=post action="/agent/save">{hidden}<input type=hidden name=user value="{esc(user)}">
+<p><label><input type=checkbox name=enabled value=yes{' checked' if on else ''}> The agent answers {esc(user)}'s
+mail tagged Agent</label></p>
+<p>What the agent should know and do (who it answers for, what it may say, how to sign):<br>
+<textarea name=instructions rows=10 cols=90>{esc(cfg.get('instructions', ''))}</textarea></p>
+<p>The user's own addresses (never answered): <input name=addresses size=60 value="{esc(', '.join(addrs))}"></p>
+<p>At most <input name=hourly_limit size=3 value="{esc(cfg.get('hourly_limit', 20))}"> messages an hour to the agent.
+Model: <select name=model>{mopts}</select> <button>Save</button></p></form>
+<h3>The agent's rules</h3>{rtable}{log_html}'''
+        body = f"""<h1>Agent</h1>
+<p>The mail agent answers mail for you, with Claude (Claude Code in the Thunderbird desktop, signed in with your
+own Claude subscription). Hand it mail with a filter in Thunderbird (Rules): as the last filter, <i>Match all
+messages</i>, action <i>Tag message</i> with the tag <b>Agent</b> (the agent may send its reply) or
+<b>Agent-draft</b> (every reply waits below for your approval). Even with Agent, Claude holds a reply for approval
+when it is not sure.</p>
+<p class=muted>Before asking Claude, the agent's own rules are tried: it adds one when a kind of mail recurs (leave it
+for you, file it, or always send the same reply), so those cost nothing. It never answers old mail fetched as
+history, mailing lists or bulk mail, automatic mail and bounces, no-reply addresses or your own addresses, a sender
+it answered in the last day, or more than the hourly limit. Claude gets no tools: it reads the message and says what
+to do; the hub only replies to the sender, files or tags the message, or adds a rule. Replies go out through the
+desktop's Thunderbird, from the account the message came in on, and are filed in its Sent folder.</p>
+<h2>Claude</h2>{claude}
+<h2>Sending</h2>{sending}
+<h2>Waiting for approval</h2>{dhtml or '<p class=muted>Nothing waiting.</p>'}
+{sections or '<p class=muted>No users yet.</p>'}"""
+        self.page("Agent", body, sess, "/agent", msg)
+
+    def agent_save(self, f):
+        try:
+            user = self._rules_user(f)
+            addrs = [a.strip().lower() for a in re.split(r"[,\s]+", f.get("addresses", "")) if a.strip()]
+            bad = [a for a in addrs if not re.match(r"^[^@\s]+@[^@\s]+$", a)]
+            if bad:
+                raise ValueError(f"not an address: {bad[0]}")
+            try:
+                limit = int(f.get("hourly_limit", "20"))
+            except ValueError:
+                raise ValueError("the hourly limit is a number")
+            if not 1 <= limit <= 200:
+                raise ValueError("the hourly limit is 1 to 200")
+            model = f.get("model", "opus")
+            if model not in AGENT_MODELS:
+                raise ValueError("choose a model")
+            instr = f.get("instructions", "").replace("\r\n", "\n").strip()
+            if len(instr) > 20000:
+                raise ValueError("the instructions are too long (20000 characters at most)")
+            on = f.get("enabled") == "yes"
+            self.app.site.save_agent_cfg(user, {"enabled": on, "instructions": instr, "addresses": addrs,
+                                                "hourly_limit": limit, "model": model})
+        except (ValueError, OSError) as e:
+            return self.flash("/agent", "err", str(e))
+        log.info("agent: settings saved for %s (%s)", user, "on" if on else "off")
+        self.flash("/agent", "ok", f"Saved. The agent {'answers' if on else 'does not answer'} {user}'s mail tagged Agent.")
+
+    def agent_login(self):
+        try:
+            os.makedirs(os.path.join(SPOOL, "status"), exist_ok=True)
+            with open(os.path.join(SPOOL, "status", "claude-login-request"), "w") as fh:
+                fh.write(time.strftime("%Y-%m-%dT%H:%M:%SZ\n", time.gmtime()))
+            os.chmod(os.path.join(SPOOL, "status", "claude-login-request"), 0o666)
+        except OSError as e:
+            return self.flash("/agent", "err", f"cannot ask the desktop: {e}")
+        self.flash("/agent", "ok", "The Claude sign-in window opens in the Thunderbird desktop in a few seconds.")
+
+    def agent_draft(self, f):
+        job_id = f.get("id", "")
+        if not re.match(r"^[A-Za-z0-9._-]+$", job_id):
+            return self.flash("/agent", "err", "unknown draft; reload the page")
+        path = os.path.join(SPOOL, "drafts", f"{job_id}.json")
+        d = spool_json("drafts", f"{job_id}.json")
+        if not isinstance(d, dict):
+            return self.flash("/agent", "err", "that draft is gone; reload the page")
+        user = d.get("user", "")
+        try:
+            if f.get("op") == "send":
+                body = f.get("body", "").replace("\r\n", "\n").strip()
+                if not body:
+                    raise ValueError("the reply is empty")
+                d.update(body=body, approved=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+                spool_write(os.path.join(SPOOL, "send", f"{job_id}.json"), d)
+                os.unlink(path)
+                self.app.site.rules_log(user, f"agent: draft to {', '.join(d.get('to') or [])} "
+                                              f"{d.get('subject')!r} approved and sent to Thunderbird")
+                text = "Sent to Thunderbird, which sends it in a few seconds."
+            else:
+                os.unlink(path)
+                self.app.site.rules_log(user, f"agent: draft to {', '.join(d.get('to') or [])} "
+                                              f"{d.get('subject')!r} discarded")
+                text = "Discarded."
+        except (ValueError, OSError) as e:
+            return self.flash("/agent", "err", str(e))
+        self.flash("/agent", "ok", text)
+
+    def agent_rule_delete(self, f):
+        try:
+            user = self._rules_user(f)
+            rules = self.app.site.agent_rules(user)
+            n = int(f.get("n", "-1"))
+            if not 0 <= n < len(rules) or rules[n].get("name") != f.get("name"):
+                raise ValueError("the rules changed meanwhile; reload the page")
+            gone = rules.pop(n)
+            self.app.site.save_agent_rules(user, rules)
+            self.app.site.rules_log(user, f"agent: rule {gone.get('name')!r} deleted in the admin UI")
+        except (ValueError, OSError) as e:
+            return self.flash("/agent", "err", str(e))
+        self.flash("/agent", "ok", f"Rule {gone.get('name')!r} deleted.")
 
     def _rules_user(self, f):
         user = f.get("user", "")

@@ -7,11 +7,24 @@
 # The preload library that tells mailhub-tbwatch about each message Thunderbird
 # stores (tbwatch.c), built apart so the image carries no compiler.
 FROM docker.io/library/debian:trixie-slim AS build
+# The Mail hub sender add-on (tbsend/) is zipped here too.
 RUN apt-get update \
- && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gcc libc6-dev \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gcc libc6-dev zip \
  && rm -rf /var/lib/apt/lists/*
 COPY tbwatch.c /src/tbwatch.c
 RUN gcc -O2 -Wall -Wextra -Werror -fPIC -shared -o /src/libmailhub-tbwatch.so /src/tbwatch.c -ldl
+COPY tbsend/ /src/tbsend/
+RUN cd /src/tbsend && zip -q -X -r /src/mailhub-send.xpi manifest.json background.js
+
+# Claude Code, for the mail agent (mailhub-agent), signed in later with the
+# owner's own Claude subscription (the "Claude sign-in" launcher). It does
+# not update itself: a rebuild of the image brings the current version.
+FROM docker.io/library/debian:trixie-slim AS claude
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends curl ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && curl -fsSL https://claude.ai/install.sh | bash \
+ && cp "$(readlink -f /root/.local/bin/claude)" /claude && /claude --version
 
 FROM docker.io/library/debian:trixie-slim
 # Debian 13 has no xpra package: it comes from xpra.org's own repository.
@@ -23,7 +36,7 @@ RUN apt-get update \
  && apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       xpra-server xpra-x11 xpra-codecs xpra-client thunderbird firefox-esr xdg-utils openssh-server xvfb \
-      fonts-dejavu-core fonts-liberation2 xauth procps dbus-x11 python3-xdg socat \
+      fonts-dejavu-core fonts-liberation2 xauth procps dbus-x11 python3-xdg socat xterm \
  && apt-get purge -y wget && apt-get autoremove -y \
  && rm -rf /var/lib/apt/lists/* \
  && useradd -u 1000 -m -d /home/tb -s /bin/bash tb \
@@ -38,13 +51,20 @@ COPY mimeapps.list /etc/xdg/mimeapps.list
 COPY admin-ui.sh /usr/local/bin/mailhub-admin-ui
 COPY relay-apply.py /usr/local/bin/mailhub-relay-apply
 COPY tbwatch.py /usr/local/bin/mailhub-tbwatch
+COPY tbsend.py /usr/local/bin/mailhub-tbsend
+COPY agent.py /usr/local/bin/mailhub-agent
+COPY claude-login.sh /usr/local/bin/mailhub-claude-login
+COPY --from=claude /claude /usr/local/bin/claude
 COPY --from=build /src/libmailhub-tbwatch.so /usr/local/lib/mailhub/libmailhub-tbwatch.so
+COPY --from=build /src/mailhub-send.xpi /usr/local/lib/mailhub/mailhub-send.xpi
 COPY mailhub-admin.desktop /usr/share/applications/mailhub-admin.desktop
+COPY mailhub-claude.desktop /usr/share/applications/mailhub-claude.desktop
 RUN chmod 755 /usr/local/sbin/mailhub-authorized-keys /usr/local/bin/mailhub-desktop /usr/local/bin/mailhub-thunderbird /usr/local/bin/mailhub-admin-ui \
-      /usr/local/bin/mailhub-relay-apply /usr/local/bin/mailhub-tbwatch \
- && chmod 644 /usr/local/lib/mailhub/libmailhub-tbwatch.so \
+      /usr/local/bin/mailhub-relay-apply /usr/local/bin/mailhub-tbwatch /usr/local/bin/mailhub-tbsend \
+      /usr/local/bin/mailhub-agent /usr/local/bin/mailhub-claude-login /usr/local/bin/claude \
+ && chmod 644 /usr/local/lib/mailhub/libmailhub-tbwatch.so /usr/local/lib/mailhub/mailhub-send.xpi \
  && chmod 644 /etc/ssh/sshd_config /etc/xpra/conf.d/99-mailhub.conf /etc/xdg/mimeapps.list \
-      /usr/share/applications/mailhub-admin.desktop
+      /usr/share/applications/mailhub-admin.desktop /usr/share/applications/mailhub-claude.desktop
 EXPOSE 22
-VOLUME ["/home/tb", "/etc/ssh/keys"]
+VOLUME ["/home/tb", "/etc/ssh/keys", "/var/spool/mailhub"]
 ENTRYPOINT ["/usr/local/bin/mailhub-desktop"]

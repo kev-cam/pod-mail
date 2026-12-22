@@ -25,9 +25,10 @@
 # headerRegex, bodyRegex, subjectBodyRegex, attachmentRegex, folderName and
 # searchBcc. Actions: Move/Copy to folder, Delete, Mark read/unread/flagged,
 # AddTag, JunkScore, Stop execution; FiltaQuilla's removeTag, removeStar,
-# markUnread, markReplied, copyAsRead. A filter with anything else (Reply and
-# Forward are next; JavaScript never) is listed by `check`, and a condition
-# that cannot run here never matches.
+# markUnread, markReplied, copyAsRead. A filter with anything else
+# (Thunderbird's own Reply and Forward, JavaScript) is listed by `check`, and a condition
+# that cannot run here never matches. A filter that adds the tag Agent or
+# Agent-draft hands the message to the agent (see "the agent" below).
 #
 # Part of pod-mail, GPLv3 (see LICENSE). The FiltaQuilla conditions follow
 # FiltaQuilla (GPLv3, github.com/RealRaven2000/FiltaQuilla).
@@ -51,6 +52,12 @@ USERS_FILE = os.environ.get("MAILHUB_USERS", "/etc/mailhub/users")
 MAIL_ROOT = os.environ.get("MAILHUB_MAIL_ROOT", "/srv/mail")
 DOVEADM = os.environ.get("MAILHUB_DOVEADM", "doveadm")
 POLL = float(os.environ.get("MAILHUB_RULES_POLL", "2"))
+
+SPOOL = os.environ.get("MAILHUB_SPOOL", "/var/spool/mailhub")
+AGENT_DIR = os.environ.get("MAILHUB_AGENT_DIR", "/etc/mailhub/agent")
+# A filter that adds the tag Agent hands the message to the agent, which may
+# send its reply; Agent-draft keeps the reply for approval (admin UI: Agent).
+AGENT_TAGS = {"agent": "send", "agent-draft": "draft"}
 
 FQ = "filtaquilla@mesquilla.com#"
 INCOMING = 0x1 | 0x20          # Thunderbird filter types: Inbox, PostPlugin (after junk classification)
@@ -511,6 +518,7 @@ class Plan:
         self.copies = []           # (folder, extra flags)
         self.move = None
         self.skipped = []          # actions that do not run here
+        self.agent = None          # "send" or "draft": the Agent / Agent-draft tag was added
 
     def __bool__(self):
         return bool(self.hits)
@@ -525,6 +533,8 @@ class Plan:
         if self.move:
             out.append(f"move to {self.move}")
         out += [f"not run here: {s}" for s in self.skipped]
+        if self.agent:
+            out.append("to the agent" + (" (draft)" if self.agent == "draft" else ""))
         return "; ".join(out) or "nothing"
 
 
@@ -555,6 +565,9 @@ def plan(filters, msg):
                 p.add.add("\\Answered")
             elif kind == "tag" and value:
                 p.add.add(value)
+                mode = AGENT_TAGS.get(value.lower())
+                if mode and p.agent != "draft":
+                    p.agent = mode
             elif kind == "untag" and value:
                 p.remove.add(value); p.add.discard(value)
             elif kind == "junk":
@@ -642,6 +655,423 @@ def carry_out(user, mailbox, uid, p):
     return where
 
 
+# ---------------------------------------------------------------- the agent
+#
+# A message one of the user's filters tags Agent (or Agent-draft) goes to the
+# agent. First the agent's own rules (RULES_DIR/USER.agent.json, which the
+# agent adds as kinds of mail recur, and the admin UI lists): the first that
+# matches decides (no reply, file it, or a fixed reply) and the model is not
+# asked. Otherwise, unless the message must not be answered (below), it is
+# queued for the desktop (SPOOL/agent/queue/), where mailhub-agent asks
+# Claude (Claude Code, signed in with the owner's subscription) and puts the
+# decision in SPOOL/agent/result/. A reply goes to SPOOL/send/ (Thunderbird
+# sends it, mailhub-tbsend) with Agent, or to SPOOL/drafts/ with Agent-draft
+# or when Claude thinks it needs the owner, for approval in the admin UI.
+# Never answered: old mail (X-Mailhub-Backfill), lists and bulk mail, other
+# automatic mail, bounces, no-reply addresses, the user's own addresses, a
+# sender answered in the last day, and anything past the hourly limit.
+# The agent is set up per user in the admin UI (AGENT_DIR/USER.json).
+
+SENDER_GAP = 86400
+PENDING_MAX = 86400
+NOREPLY = re.compile(r"^(no[-_.]?reply|do[-_.]?not[-_.]?reply|mailer-daemon|postmaster|bounces?|"
+                     r"notifications?|alerts?)([+._-].*)?$", re.I)
+RULE_FIELDS = {"from": "from", "to": "to or cc", "subject": "subject", "body": "body", "list-id": '"List-Id"'}
+RULE_OPS = ("contains", "is", "begins with", "ends with")
+RULE_ACTIONS = ("no reply", "file", "canned reply")
+MAX_AGENT_RULES = 200
+TAG_OK = re.compile(r"^[A-Za-z0-9_$-]{1,40}$")
+
+
+def now_iso():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def spool(*p):
+    return os.path.join(SPOOL, *p)
+
+
+def write_json(path, obj, mode=0o666):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=1, ensure_ascii=False)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def read_json(path, default=None):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def agent_config(user):
+    """The user's agent settings (admin UI: Agent), or None when not set up."""
+    c = read_json(os.path.join(AGENT_DIR, f"{user}.json"))
+    if not isinstance(c, dict) or not c.get("enabled", True):
+        return None
+    c.setdefault("instructions", "")
+    c.setdefault("addresses", [])
+    c.setdefault("hourly_limit", 20)
+    c.setdefault("model", "opus")
+    return c
+
+
+def agent_rules_path(user):
+    return os.path.join(RULES_DIR, f"{user}.agent.json")
+
+
+def load_agent_rules(user):
+    r = read_json(agent_rules_path(user), {})
+    return r.get("rules", []) if isinstance(r, dict) else []
+
+
+def save_agent_rules(user, rules):
+    write_json(agent_rules_path(user), {"rules": rules}, 0o644)
+
+
+def agent_state_path(user):
+    return os.path.join(MAIL_ROOT, user, ".mailhub-agent.json")
+
+
+def load_agent_state(user):
+    st = read_json(agent_state_path(user), {})
+    st = st if isinstance(st, dict) else {}
+    st.setdefault("replied", {})
+    st.setdefault("recent", [])
+    st.setdefault("pending", {})
+    return st
+
+
+def save_agent_state(user, st):
+    t = time.time()
+    st["replied"] = {a: w for a, w in st["replied"].items() if t - w < SENDER_GAP}
+    st["recent"] = [w for w in st["recent"] if t - w < 3600]
+    write_json(agent_state_path(user), st, 0o600)
+
+
+def rule_filter(r):
+    f = Filter(r.get("name", "agent rule"))
+    f.type = INCOMING
+    all_ = r.get("match", "all") != "any"
+    f.terms = [Term(all_, RULE_FIELDS[c["field"]], c["op"], c["value"]) for c in r.get("conditions", [])]
+    return f
+
+
+def valid_folder(name):
+    if not isinstance(name, str):
+        return None
+    name = name.strip().strip("/")
+    if not name or len(name) > 200 or any(ord(c) < 32 for c in name) \
+            or any(part in ("", ".", "..") for part in name.split("/")):
+        return None
+    return name
+
+
+def check_rule(r, existing):
+    """The rule cleaned up, or raise ValueError saying what is wrong with it."""
+    if not isinstance(r, dict):
+        raise ValueError("not a rule")
+    name = one_line(str(r.get("name") or ""), 80)
+    if not name:
+        raise ValueError("the rule has no name")
+    conds = r.get("conditions")
+    if not isinstance(conds, list) or not 1 <= len(conds) <= 5:
+        raise ValueError("a rule needs 1 to 5 conditions")
+    clean = []
+    for c in conds:
+        if not isinstance(c, dict) or c.get("field") not in RULE_FIELDS or c.get("op") not in RULE_OPS:
+            raise ValueError(f"condition {c!r}: field must be one of {', '.join(RULE_FIELDS)}, op one of {', '.join(RULE_OPS)}")
+        v = str(c.get("value") or "").strip()
+        if len(v) < 3 or len(v) > 200:
+            raise ValueError(f"condition {c['field']} {c['op']} {v!r}: the value must be 3 to 200 characters")
+        clean.append({"field": c["field"], "op": c["op"], "value": v})
+    action = r.get("action")
+    if action not in RULE_ACTIONS:
+        raise ValueError(f"action must be one of {', '.join(RULE_ACTIONS)}")
+    out = {"name": name, "match": "any" if r.get("match") == "any" else "all", "conditions": clean, "action": action}
+    if action == "file":
+        folder = valid_folder(r.get("folder"))
+        if not folder:
+            raise ValueError("a file rule needs a folder")
+        out["folder"] = folder
+    if action == "canned reply":
+        text = str(r.get("reply_text") or "").strip()
+        if not text or len(text) > 5000:
+            raise ValueError("a canned reply needs its text (up to 5000 characters)")
+        out["reply_text"] = text
+    if len(existing) >= MAX_AGENT_RULES:
+        raise ValueError(f"there are {MAX_AGENT_RULES} agent rules already")
+    key = (out["match"], sorted(json.dumps(c, sort_keys=True) for c in clean))
+    for e in existing:
+        if (e.get("match", "all"), sorted(json.dumps(c, sort_keys=True) for c in e.get("conditions", []))) == key:
+            raise ValueError(f"rule {e.get('name')!r} has the same conditions")
+    return out
+
+
+def reply_address(msg):
+    for h in ("Reply-To", "From"):
+        for _, addr in msg.addresses(h):
+            if "@" in addr:
+                return addr.strip()
+    return None
+
+
+def why_not_answer(msg, cfg, st):
+    """Why this message must not be answered, or None."""
+    if msg.header("X-Mailhub-Backfill").strip().lower() == "yes":
+        return "old mail (fetched as history)"
+    if msg.header("X-Mailhub-Agent"):
+        return "sent by the agent itself"
+    auto = msg.header("Auto-Submitted").strip().lower()
+    if auto and auto != "no":
+        return f"automatic mail (Auto-Submitted: {auto})"
+    if msg.header("Precedence").strip().lower() in ("bulk", "list", "junk", "auto_reply"):
+        return f"bulk mail (Precedence: {msg.header('Precedence').strip()})"
+    if msg.header("List-Id") or msg.header("List-Unsubscribe") or msg.header("List-Post"):
+        return "mailing-list or bulk mail"
+    if re.search(r"\b(all|oof|autoreply)\b", msg.header("X-Auto-Response-Suppress"), re.I):
+        return "the sender asks for no automatic replies"
+    if msg.header("Return-Path").strip() == "<>":
+        return "a bounce"
+    to = reply_address(msg)
+    if not to:
+        return "no address to reply to"
+    if NOREPLY.match(to.split("@")[0]):
+        return f"a no-reply address ({to})"
+    own = {a.lower() for a in cfg.get("addresses", [])}
+    if to.lower() in own:
+        return f"the user's own address ({to})"
+    t = time.time()
+    if t - st["replied"].get(to.lower(), 0) < SENDER_GAP:
+        return f"{to} was answered in the last day"
+    if len([w for w in st["recent"] if t - w < 3600]) >= int(cfg.get("hourly_limit") or 20):
+        return f"the hourly limit ({cfg.get('hourly_limit')}) is reached"
+    return None
+
+
+def re_subject(subject):
+    s = one_line(subject or "", 200)
+    return s if RE_PREFIX.match(s) else f"Re: {s}"
+
+
+def queue_reply(user, msg, body, mode, why, job_id, st):
+    """Put a reply in the send queue (mode send) or with the drafts."""
+    to = reply_address(msg)
+    rec = {"id": job_id, "user": user, "to": [to], "subject": re_subject(msg.subject), "body": body,
+           "reply_to": msg.header("Message-ID").strip() or None, "created": now_iso(), "reason": why,
+           "original": {"from": msg.header("From"), "subject": msg.subject, "date": msg.header("Date")}}
+    st["replied"][to.lower()] = time.time()
+    st["recent"].append(time.time())
+    if mode == "send":
+        write_json(spool("send", f"{job_id}.json"), rec)
+        return f"reply to {to} sent to Thunderbird"
+    write_json(spool("drafts", f"{job_id}.json"), rec)
+    return f"reply to {to} waits for approval"
+
+
+def find_uid(user, mailbox, message_id):
+    if not message_id:
+        return None
+    out = doveadm("search", "-u", user, "mailbox", mailbox, "header", "Message-ID", message_id,
+                  check=False).stdout.decode(errors="replace")
+    found = [int(l.split()[1]) for l in out.splitlines() if len(l.split()) == 2 and l.split()[1].isdigit()]
+    return found[-1] if found else None
+
+
+def file_message(user, mailbox, uid, folder):
+    if not uid or folder == mailbox:
+        return mailbox
+    ensure_folder(user, folder)
+    doveadm("move", "-u", user, folder, "mailbox", mailbox, "uid", str(uid))
+    return folder
+
+
+def mailbox_names(user):
+    out = doveadm("mailbox", "list", "-u", user, check=False).stdout.decode(errors="replace")
+    return [l.strip() for l in out.splitlines() if l.strip()][:300]
+
+
+def rule_summary(r):
+    conds = f" {'or' if r.get('match') == 'any' else 'and'} ".join(
+        f"{c['field']} {c['op']} {c['value']!r}" for c in r.get("conditions", []))
+    what = r.get("action")
+    if what == "file":
+        what = f"file in {r.get('folder')}"
+    return f"{r.get('name')}: if {conds} -> {what}"
+
+
+def new_job_id(user, uid):
+    return f"{user}-{uid or 'x'}-{time.time_ns() // 1000}"
+
+
+def agent_step(user, mailbox, uid, msg, mode):
+    """The agent's part for a message the filters tagged Agent: a line for the log."""
+    cfg = agent_config(user)
+    if not cfg:
+        return "agent: not set up for this user (admin UI: Agent)"
+    st = load_agent_state(user)
+    message_id = msg.header("Message-ID").strip()
+    if uid is None:
+        uid = find_uid(user, mailbox, message_id)
+    rules = load_agent_rules(user)
+    for r in rules:
+        try:
+            hit = matches(rule_filter(r), msg)
+        except (KeyError, TypeError):
+            continue
+        if not hit:
+            continue
+        r["hits"] = r.get("hits", 0) + 1
+        r["last_hit"] = now_iso()
+        save_agent_rules(user, rules)
+        name = r.get("name")
+        if r.get("action") == "no reply":
+            return f"agent rule {name!r}: left for the user"
+        if r.get("action") == "file":
+            where = file_message(user, mailbox, uid, r.get("folder"))
+            return f"agent rule {name!r}: filed in {where}"
+        why = why_not_answer(msg, cfg, st)
+        if why:
+            return f"agent rule {name!r}: not answered ({why})"
+        what = queue_reply(user, msg, r.get("reply_text", ""), mode, f"agent rule {name!r}",
+                           new_job_id(user, uid), st)
+        save_agent_state(user, st)
+        return f"agent rule {name!r}: {what}"
+    why = why_not_answer(msg, cfg, st)
+    if why:
+        return f"agent: not answered ({why})"
+    job_id = new_job_id(user, uid)
+    job = {"id": job_id, "user": user, "mode": mode, "model": cfg.get("model"),
+           "instructions": cfg.get("instructions", ""), "created": now_iso(),
+           "rules": [rule_summary(r) for r in rules], "folders": mailbox_names(user),
+           "reply_address": reply_address(msg)}
+    os.makedirs(spool("agent", "queue"), exist_ok=True)
+    eml = spool("agent", "queue", f"{job_id}.eml")
+    with open(eml + ".tmp", "wb") as f:
+        f.write(msg.raw)
+    os.chmod(eml + ".tmp", 0o644)
+    os.replace(eml + ".tmp", eml)
+    write_json(spool("agent", "queue", f"{job_id}.json"), job)
+    st["pending"][job_id] = {"mailbox": mailbox, "uid": uid, "message_id": message_id, "mode": mode,
+                             "when": time.time()}
+    # counted now, so a burst of mail cannot queue past the limits
+    to = reply_address(msg)
+    st["replied"][to.lower()] = time.time()
+    st["recent"].append(time.time())
+    save_agent_state(user, st)
+    return "agent: asked Claude" + (" (the reply waits for approval)" if mode == "draft" else "")
+
+
+def agent_result(user, res, st):
+    """Carry out what came back from the desktop for one job: a line for the log."""
+    job_id = res.get("id")
+    pend = st["pending"].pop(job_id, None)
+    if not pend:
+        return None
+    mailbox, mode = pend["mailbox"], pend["mode"]
+    uid = find_uid(user, mailbox, pend.get("message_id")) or pend.get("uid")
+    try:
+        msg = Message(fetch(user, mailbox, uid)) if uid else None
+    except RuntimeError:
+        msg = None
+    if msg is None or (pend.get("message_id") and msg.header("Message-ID").strip() != pend["message_id"]):
+        return f"agent: {job_id}: the message is no longer in {mailbox}; nothing done"
+    subj = one_line(msg.subject)
+    if not res.get("ok"):
+        return f"agent: {subj!r}: Claude was not asked or did not answer: {one_line(str(res.get('error')), 200)}"
+    d = res.get("decision") if isinstance(res.get("decision"), dict) else {}
+    reason = one_line(str(d.get("reason") or ""), 200)
+    out = []
+    action = d.get("action")
+    body = str(d.get("reply") or "").strip()
+    if action in ("reply", "draft") and body and len(body) <= 20000:
+        cfg = agent_config(user) or {"addresses": [], "hourly_limit": 20}
+        # the limits were counted when the job was queued
+        to = reply_address(msg)
+        st2 = {"replied": {}, "recent": [], "pending": {}}
+        why = why_not_answer(msg, cfg, st2)
+        if why:
+            out.append(f"not answered ({why})")
+        else:
+            send_mode = "send" if action == "reply" and mode == "send" else "draft"
+            out.append(queue_reply(user, msg, body, send_mode, reason, job_id, st2))
+            st["replied"][to.lower()] = time.time()
+    elif action in ("reply", "draft"):
+        out.append("no usable reply text")
+    else:
+        out.append("no reply")
+    tags = [t for t in (d.get("tags") or []) if isinstance(t, str) and TAG_OK.match(t)][:5]
+    tags = [t for t in tags if t.lower() not in AGENT_TAGS]
+    if tags:
+        doveadm("flags", "add", "-u", user, " ".join(tags), "mailbox", mailbox, "uid", str(uid))
+        out.append("tagged " + ", ".join(tags))
+    folder = valid_folder(d.get("file_to")) if d.get("file_to") else None
+    if folder and folder != mailbox:
+        file_message(user, mailbox, uid, folder)
+        out.append(f"filed in {folder}")
+    if d.get("new_rule"):
+        rules = load_agent_rules(user)
+        try:
+            r = check_rule(d["new_rule"], rules)
+            r.update({"created": now_iso(), "from_message": subj, "hits": 0})
+            rules.append(r)
+            save_agent_rules(user, rules)
+            out.append(f"new rule {r['name']!r}")
+        except ValueError as e:
+            out.append(f"rule not added ({e})")
+    return f"agent: {subj!r}: " + "; ".join(out) + (f" — {reason}" if reason else "")
+
+
+def agent_results():
+    """Take in the desktop's answers (SPOOL/agent/result/) and forget jobs
+    nobody answered within a day."""
+    rdir = spool("agent", "result")
+    try:
+        names = sorted(n for n in os.listdir(rdir) if n.endswith(".json"))
+    except FileNotFoundError:
+        names = []
+    by_user = {}
+    for n in names:
+        res = read_json(os.path.join(rdir, n), {})
+        user = str(res.get("id", "")).rsplit("-", 2)[0] if isinstance(res, dict) else ""
+        by_user.setdefault(user, []).append((n, res))
+    for user in users():
+        sp = agent_state_path(user)
+        if not os.path.exists(sp) and user not in by_user:
+            continue
+        st = load_agent_state(user)
+        changed = False
+        for n, res in by_user.get(user, []):
+            try:
+                line = agent_result(user, res, st)
+            except RuntimeError as e:
+                line = f"agent: {res.get('id')}: error: {e}"
+            if line:
+                log(f"{user}: {line}")
+                write_status(user, line)
+            os.unlink(os.path.join(rdir, n))
+            changed = True
+        t = time.time()
+        for job_id, pend in list(st["pending"].items()):
+            if t - pend.get("when", t) > PENDING_MAX:
+                st["pending"].pop(job_id)
+                write_status(user, f"agent: {job_id}: no answer from the desktop within a day; dropped")
+                for ext in (".json", ".eml"):
+                    try:
+                        os.unlink(spool("agent", "queue", job_id + ext))
+                    except FileNotFoundError:
+                        pass
+                changed = True
+        if changed:
+            save_agent_state(user, st)
+    for n, _ in [x for u, xs in by_user.items() if u not in users() for x in xs]:
+        os.unlink(os.path.join(rdir, n))
+
+
 class Rules:
     """A user's filters, read again when the file changes."""
 
@@ -720,8 +1150,10 @@ def process_user(user, rules):
                 msg = Message(fetch(user, "INBOX", uid), flags_of(user, "INBOX", uid))
                 p = plan(filters, msg)
                 if p:
-                    carry_out(user, "INBOX", uid, p)
+                    where = carry_out(user, "INBOX", uid, p)
                     line = f"uid {uid} {one_line(msg.subject)!r}: {', '.join(p.hits)} -> {p.describe()}"
+                    if p.agent:
+                        line += "; " + agent_step(user, where, uid if where == "INBOX" else None, msg, p.agent)
                     log(f"{user}: {line}")
                     write_status(user, line)
             except RuntimeError as e:
@@ -760,6 +1192,10 @@ def serve():
                 except Exception as e:                # one user's trouble must not stop the rest
                     log(f"{user}: {e!r}")
                 seen[user] = stamp
+        try:
+            agent_results()
+        except Exception as e:
+            log(f"agent results: {e!r}")
         if full:
             last_full = time.time()
         time.sleep(POLL)

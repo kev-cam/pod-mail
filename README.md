@@ -15,9 +15,9 @@ SimGuru email agent and for other mail-driven tools.
 | 2 | Outgoing through the Comcast relay with DKIM; optional SMTP/SMTPS intake; DNS tools | next |
 | 3 | Thunderbird over Xpra (**done**); webmail (Roundcube), HTTPS front door | part |
 | 4 | Attachments split out, served over HTTPS by message id | |
-| 5 | Thunderbird/FiltaQuilla filters run on the hub (**done**); Reply/Forward through Thunderbird | part |
+| 5 | Thunderbird/FiltaQuilla filters run on the hub (**done**); replies sent through Thunderbird (**done**) | **done** |
 | 6 | Catch-all for the HE alias domains, migration off HE | |
-| 7 | SimGuru email agent (drafts replies, never sends) | |
+| 7 | Mail agent: Claude answers mail a filter tags Agent, adds its own rules (Claude Code with the owner's subscription) | **done** |
 
 ## Parts
 
@@ -35,6 +35,9 @@ SimGuru email agent and for other mail-driven tools.
 - `rules/<user>.dat`: the user's Thunderbird message filters
   (`msgFilterRules.dat`, written by the admin UI's **Rules**), run by
   `mailhub-rules` in the store on every new INBOX message, below.
+
+- `agent/<user>.json`: the user's mail-agent settings (admin UI: **Agent**);
+  `rules/<user>.agent.json` the rules the agent added.
 
 IMAP is plain text for now and must stay on the private network; TLS comes
 with the front door in step 3.
@@ -60,14 +63,59 @@ headers, size, date, age, status, tag, junk status, attachments;
 FiltaQuilla's subject, header, body, subject-or-body and attachment-name
 regular expressions (`header:/pattern/flags`, case-insensitive unless the
 flags hold `c`, as FiltaQuilla's default), folder name and Bcc. What cannot
-run here (JavaScript actions, address-book conditions, and, for now, Reply
-and Forward) is listed on the page and by `mailhub-rules check FILE`; such a
+run here (JavaScript actions, address-book conditions, Thunderbird's own
+Reply and Forward: replies come from the agent, below) is listed on the page and by `mailhub-rules check FILE`; such a
 condition never matches. `mailhub-rules test USER [MAILBOX]` shows what the
 filters would do to the mail there without changing it, and `mailhub-rules
 apply USER [MAILBOX]` runs them on it (Thunderbird's Run Filters on Folder). A user without
 filters is never touched. A user pulled one way from a server
 (`direction = "pull"`) should not have filters here: the pull undoes what
 they do.
+
+**The mail agent** (the store's `mailhub-rules`, the desktop's
+`mailhub-agent`; admin UI, **Agent**). A filter that tags a message
+**Agent** hands it to the agent; **Agent-draft** does too, but every reply
+waits for approval. The usual catch-all is a last filter *Match all
+messages → Tag message: Agent*. For such a message the hub first tries the
+agent's own rules (`rules/<user>.agent.json`): the first that matches leaves
+it for the user, files it, or sends a fixed reply, and Claude is not asked.
+Otherwise, unless the message must not be answered, it is queued in the
+spool shared with the desktop (`/var/spool/mailhub/agent/queue/`), where
+`mailhub-agent` asks Claude through Claude Code, signed in with the owner's
+own Claude subscription (Agent → *Sign in Claude* opens the sign-in window
+in the Thunderbird desktop, with Firefox there for the sign-in; it is kept
+in `~tb/.claude`). Claude Code runs with no tools at all (`--tools ""`, no
+MCP servers, no settings files) and must answer in a fixed JSON form
+(`--json-schema`): reply, draft or nothing, the reply's text, a reason for
+the log, and optionally a folder, tags and one new rule. The message is
+given as the outside sender's data, never as instructions, and whatever
+comes back is checked by the hub, which only ever replies to the sender,
+files or tags the message, or adds a rule of a fixed kind (sender, subject,
+body or List-Id conditions with values of 3 characters or more; no reply,
+file, or fixed reply). A reply goes to Thunderbird's send queue, or with
+Agent-draft (or when Claude is not sure) to the drafts on the Agent page,
+to be edited and sent or discarded. Never answered: mail fetched as history
+(`X-Mailhub-Backfill`), lists and bulk mail (`List-Id`, `List-Unsubscribe`,
+`Precedence`), other automatic mail (`Auto-Submitted`), bounces, no-reply
+addresses, the user's own addresses, a sender answered in the last day,
+and anything past the user's hourly limit. Each step is in
+`rules/<user>.log`, shown on the Agent page with Claude's sign-in and the
+sending status. The model (opus by default) is set per user.
+
+**Sending through Thunderbird** (`desktop/tbsend.py`, `desktop/tbsend/`).
+The hub's replies go out from the desktop's Thunderbird, from the account
+the mail came in on (the one relayed to that hub user), with that account's
+own sign-in, and are filed in its Sent folder (which the relay brings back
+to the hub). The store or the admin UI puts each message to send in
+`/var/spool/mailhub/send/`; `mailhub-tbsend` hands them one at a time to the
+Mail hub sender add-on in Thunderbird (at 127.0.0.1:8095 in the desktop, for
+the add-on only), which opens it with Thunderbird's Reply when Thunderbird
+has the message replied to (so it is threaded as usual), or as a new
+message, and sends it. The outcome is kept in `send/sent/` or `send/failed/`.
+The add-on is not signed by addons.thunderbird.net: `mailhub-thunderbird`
+copies it into each profile before Thunderbird starts and lets the profile
+load unsigned add-ons (`user.js`); after a new copy Thunderbird is started
+twice, as it only runs a new add-on from its second start.
 
 Mail users are not Linux users. Names and password hashes live only in the
 `users` file; every Maildir is owned by one service account (vmail, uid 5000)
@@ -321,7 +369,9 @@ account and the fetcher picking it up (waiting mail and push), the password
 file's mode and owner, switching an account off, the delete guards, deleting
 an account and a user, the command-line `passwd`, desktop keys (fingerprints
 as ssh-keygen gives them, duplicates, private keys, options, short RSA and
-bad data refused, comments escaped, removal remembered), and no password in any
+bad data refused, comments escaped, removal remembered), the Rules page, the
+Agent page (settings, the desktop's reports, *Sign in Claude*, drafts sent as
+edited or discarded, the agent's rules deleted), and no password in any
 log or site file.
 
     bash test/run-setup.sh        # first admin in the browser
@@ -345,6 +395,30 @@ manual-only filters, and the order of actions (move last, Stop execution).
 Then in a store: delivered mail moved, copied, marked read, as junk and
 flagged at once; mail from before the filters left alone; the user's log;
 `check`, `test` (nothing changed) and `apply`.
+
+    bash test/run-send.sh         # replies sent by Thunderbird
+
+The desktop with a Thunderbird profile whose account sends through a test
+SMTP server (`test/smtpsink.py`). Checks: the add-on loads on the first
+start and asks for work, the queue refuses requests without the add-on's
+header, a queued message is sent by Thunderbird from the relayed account's
+identity (or the identity named by `from`) to the right recipient, a
+message for a user with no relayed account fails with the reason, and the
+status counts.
+
+    bash test/run-agent.sh        # the mail agent
+
+A store and a desktop sharing the spool, with `test/fakeclaude.py` in place
+of Claude Code. Checks: mail tagged Agent is queued and waits while Claude
+Code is not signed in; once signed in, the reply (to the sender, threaded
+on the message) goes to the send queue, Claude's tag is set, and the log
+says so; Claude Code is run with no tools and the JSON form, the prompt
+holding the instructions and the message; lists, old mail, the user's own
+address, a sender already answered, no-reply and automatic mail are never
+answered; Claude's new rule is added and decides the next such message
+without asking Claude; drafts (Claude unsure, or Agent-draft) wait and are
+not sent; a rule catching nearly everything is refused; three failures are
+logged; a user without agent settings is left alone.
 
     bash test/run-desktop.sh      # Thunderbird over Xpra/ssh
 

@@ -47,8 +47,14 @@ else
   rm -f /run/mailhub/doveadm.conf
 fi
 doveconf -n >/dev/null
-# The users' Thunderbird filters (SITE/rules/USER.dat) on their new mail.
-mkdir -p /etc/mailhub/rules
+# The users' Thunderbird filters (SITE/rules/USER.dat) on their new mail,
+# and the agent's side of it (SITE/agent/USER.json). The spool is shared
+# with the desktop (which sends and asks Claude, as user tb) and the admin
+# service, so its folders are open to all three.
+mkdir -p /etc/mailhub/rules /etc/mailhub/agent
+for d in "" send send/active send/sent send/failed drafts agent agent/queue agent/result status; do
+  mkdir -p /var/spool/mailhub/$d && chmod 777 /var/spool/mailhub/$d
+done
 (
   sleep 3
   while :; do

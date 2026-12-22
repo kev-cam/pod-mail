@@ -81,6 +81,31 @@ rm -rf /home/tb/.xpra/* /run/user/1000/xpra
     sleep 10
   done
 ) &
+# mailhub-tbsend: the hub's send queue (the spool shared with the store and
+# the admin service), handed to the Mail hub sender add-on in Thunderbird.
+SPOOL=/var/spool/mailhub
+for d in $SPOOL $SPOOL/send $SPOOL/send/active $SPOOL/send/sent $SPOOL/send/failed $SPOOL/status \
+         $SPOOL/drafts $SPOOL/agent $SPOOL/agent/queue $SPOOL/agent/result; do
+  install -d -m 777 $d; chmod 777 $d
+done
+(
+  while :; do
+    runuser -u tb -- env HOME=/home/tb MAILHUB_SPOOL=$SPOOL mailhub-tbsend || true
+    echo "mailhub-desktop: mailhub-tbsend ended; starting it again in 10 s" >&2
+    sleep 10
+  done
+) &
+# mailhub-agent: the agent's questions to Claude (Claude Code, signed in by
+# the owner with "Claude sign-in" in the session's menu).
+(
+  while :; do
+    runuser -u tb -- env HOME=/home/tb MAILHUB_SPOOL=$SPOOL ${MAILHUB_CLAUDE:+MAILHUB_CLAUDE=$MAILHUB_CLAUDE} \
+      ${MAILHUB_AGENT_RETRY:+MAILHUB_AGENT_RETRY=$MAILHUB_AGENT_RETRY} \
+      mailhub-agent || true
+    echo "mailhub-desktop: mailhub-agent ended; starting it again in 10 s" >&2
+    sleep 10
+  done
+) &
 (
   while :; do
     rm -f /tmp/.X100-lock /tmp/.X11-unix/X100

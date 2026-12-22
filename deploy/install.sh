@@ -134,7 +134,7 @@ cat > "$Q/$N.network" <<EOF
 [Network]
 NetworkName=$N
 EOF
-for v in mail secrets fetch-state; do
+for v in mail secrets fetch-state spool; do
   cat > "$Q/$N-$v.volume" <<EOF
 # pod-mail volume (written by deploy/install.sh)
 [Volume]
@@ -156,6 +156,7 @@ Network=$N.network
 NetworkAlias=store
 Volume=$N-mail.volume:/srv/mail
 Volume=$SITE:/etc/mailhub:z
+Volume=$N-spool.volume:/var/spool/mailhub
 ${IMAP:+PublishPort=$IMAP:143}
 $doveadm_secret
 
@@ -213,6 +214,7 @@ Network=$N.network
 NetworkAlias=admin
 Volume=$SITE:/etc/mailhub:z
 Volume=$N-secrets.volume:/var/lib/mailhub/secrets
+Volume=$N-spool.volume:/var/spool/mailhub
 ${DESKTOP:+Volume=$N-desktop-home.volume:/var/lib/mailhub/desktop-home:ro}
 PublishPort=$ADMIN:8080
 Environment=MAILHUB_DESKTOP=$DESKTOP
@@ -264,6 +266,7 @@ Volume=$SITE/setup:/etc/mailhub-setup:ro,z
 Volume=$SITE/relay:/etc/mailhub-relay:ro,z
 Volume=$N-desktop-home.volume:/home/tb
 Volume=$N-desktop-hostkeys.volume:/etc/ssh/keys
+Volume=$N-spool.volume:/var/spool/mailhub
 PublishPort=$DESKTOP:22
 
 [Service]
@@ -323,7 +326,7 @@ if [ "$START" = --start ]; then
   # systemd remembers a network/volume unit as done even if the network or
   # volume was removed since: make it create them again
   podman network exists $N || systemctl --user restart $N-network.service
-  for v in mail secrets fetch-state ${DESKTOP:+desktop-home desktop-hostkeys}; do
+  for v in mail secrets fetch-state spool ${DESKTOP:+desktop-home desktop-hostkeys}; do
     podman volume exists $N-$v || systemctl --user restart $N-$v-volume.service
   done
   systemctl --user restart $units || die "a service did not start; see: journalctl --user -u $N-store -n 30"

@@ -1,0 +1,12 @@
+{
+  "manifest_version": 2,
+  "name": "Mail hub sender",
+  "description": "Sends the replies the mail hub queues (its rules and its agent), from the matching Thunderbird account, with that account's own sign-in.",
+  "version": "1.0",
+  "author": "pod-mail (GPLv3)",
+  "browser_specific_settings": {
+    "gecko": {"id": "mailhub-send@pod-mail", "strict_min_version": "128.0"}
+  },
+  "background": {"scripts": ["background.js"]},
+  "permissions": ["compose", "compose.send", "messagesRead", "accountsRead", "http://127.0.0.1/*"]
+}
