@@ -163,6 +163,8 @@ deliver other "Hello other" "Jo <jo@example.com>"
 wait_for 20 logged "agent: not set up for this user" other && ok "a user without agent settings: the log says so, nothing asked" \
   || bad "other: $(cat "$T/hub/rules/other.log" 2>&1)"
 st | grep -q '"signed_in": true' && st | grep -q '"email": "owner@example.com"' && ok "the status shows the sign-in" || bad "status: $(st)"
+sverr=$(podman logs $P-store 2>&1 | grep -i 'sieve' | grep -i error | head -2)
+[ -z "$sverr" ] && ok "deliveries run the global Sieve script without errors (it is compiled at start)" || bad "sieve: $sverr"
 
 [ $fail = 0 ] && echo "ALL PASS" || { echo "SOME FAILED"; podman logs $P-store 2>&1 | grep -i -e rules -e agent | tail -10; podman logs $P-desktop 2>&1 | grep agent | tail -10; }
 exit $fail

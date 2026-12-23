@@ -17,6 +17,11 @@ mkdir -p /srv/mail /etc/mailhub/sieve /run/dovecot
 chown vmail:vmail /srv/mail
 [ -f /etc/mailhub/users ] || { echo "mailhub-store: /etc/mailhub/users missing" >&2; exit 1; }
 [ -f /etc/mailhub/sieve/before.sieve ] || printf 'require ["fileinto"];\n' > /etc/mailhub/sieve/before.sieve
+# Deliveries run as vmail, which cannot write the compiled global script next
+# to it, so compile it here (as root) on every start; a broken script is
+# reported but does not stop the store.
+sievec /etc/mailhub/sieve/before.sieve ||
+  echo "mailhub-store: /etc/mailhub/sieve/before.sieve does not compile" >&2
 # Per-user Sieve scripts may be dropped in /etc/mailhub/sieve/users/<user>.sieve;
 # they are installed as the user's active script on start.
 if [ -d /etc/mailhub/sieve/users ]; then
