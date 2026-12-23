@@ -117,7 +117,7 @@ chmod 666 "$T/fake/scripts.jsonl"
 
 echo "== start"
 podman network create $NET >/dev/null
-podman run -d --name $P-store --network $NET --network-alias store -v "$T/hub:/etc/mailhub:z" \
+podman run -d --name $P-store --network $NET --network-alias store -e MAILHUB_RULES_RERUN=3 -v "$T/hub:/etc/mailhub:z" \
   -v $P-spool:/var/spool/mailhub localhost/mailhub-store:dev >/dev/null
 podman run -d --name $P-desktop --network $NET -v "$T/keys:/etc/mailhub-ssh:ro,z" -v "$T/setup:/etc/mailhub-setup:ro,z" \
   -v "$T/relay:/etc/mailhub-relay:ro,z" -v $P-home:/home/tb -v $P-spool:/var/spool/mailhub -v "$T/fake:/fake:z" \
@@ -261,6 +261,8 @@ echo "$r" | grep -q '"seen": true' && grep -q '"where": "thread", "text": "Done.
   && ok "a reply in the thread is posted too" || bad "reply: $r"
 r=$(podman exec -u tb $P-desktop mailhub-expand act chat comment http://127.0.0.1:8099/thread/1 "Wrong page.")
 echo "$r" | grep -q "is not a page to comment on the post on" && ok "an action on a page it is not for is refused" || bad "wrong page: $r"
+! grep -q "again: " "$T"/hub/rules/*.log && ok "the filters running again (every 3 s here) expanded nothing twice, asked the agent nothing twice" \
+  || bad "again: $(grep -h 'again: ' "$T"/hub/rules/*.log | head -3)"
 
 [ $fail = 0 ] && echo "ALL PASS" || { echo "SOME FAILED"; podman logs $P-store 2>&1 | grep -i expand | tail -10; podman logs $P-desktop 2>&1 | grep -i -e expand -e chrom | tail -15; }
 exit $fail

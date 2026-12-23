@@ -10,6 +10,8 @@
 #   mailhub-rules apply USER [MAILBOX] [--limit N]
 #                                    run the filters on mail already there (as Thunderbird's
 #                                    Run Filters on Folder)
+#   mailhub-rules rerun [USER...]    run the filters again on unread and To Do INBOX mail
+#                                    now (serve does it every MAILHUB_RULES_RERUN seconds)
 #
 # A user's filters are /etc/mailhub/rules/USER.dat (SITE/rules/USER.dat), in
 # Thunderbird's own format (msgFilterRules.dat): edited in Thunderbird, with
@@ -95,6 +97,12 @@ class Filter:
     @property
     def incoming(self):
         return bool(self.type & INCOMING)
+
+    @property
+    def key(self):
+        """The filter, as remembered for a message it acted on: its name and its
+        actions (given other actions, it counts as a new filter)."""
+        return f"{self.name}#{hashlib.sha1(json.dumps(self.actions).encode()).hexdigest()[:8]}"
 
 
 def file_values(text):
@@ -522,6 +530,8 @@ class Plan:
 
     def __init__(self):
         self.hits = []             # filter names
+        self.keys = []             # their Filter.key
+        self.passed = []           # filters that matched but had acted on the message before
         self.add, self.remove = set(), set()
         self.copies = []           # (folder, extra flags)
         self.move = None
@@ -552,12 +562,26 @@ class Plan:
 ORDER = {"move": 2, "delete": 2}
 
 
-def plan(filters, msg):
+def ends_filtering(f):
+    return any(action_kind(a) in ("stop", "delete") or (action_kind(a) == "move" and folder_of(a[1]))
+               for a in f.actions)
+
+
+def plan(filters, msg, done=()):
+    """done: the keys of filters that acted on this message before (when the
+    filters run again): they do nothing now, but still end the filtering
+    where they would."""
     p = Plan()
     for f in filters:
         if not f.enabled or not f.incoming or not matches(f, msg):
             continue
+        if f.key in done:
+            p.passed.append(f.name)
+            if ends_filtering(f):
+                break
+            continue
         p.hits.append(f.name)
+        p.keys.append(f.key)
         stop = False
         # as Thunderbird: Move and Delete after the other actions
         for a in sorted(f.actions, key=lambda a: ORDER.get(action_kind(a), 0)):
@@ -1539,36 +1563,29 @@ def process_user(user, rules):
         except FileNotFoundError:
             pass
         return
-    try:
-        with open(sp, encoding="utf-8") as f:
-            st = json.load(f)
-    except (FileNotFoundError, ValueError):
-        st = None
+    st = load_state(user)
     try:
         now = status(user)
     except RuntimeError:
         return
     if not st or st.get("uidvalidity") != now.get("uidvalidity") or not filters:
         # first sight (or the mailbox was rebuilt): from now on, not the mail already there
-        st = {"uidvalidity": now.get("uidvalidity"), "last": now.get("uidnext", 1) - 1}
+        # (nor when the filters run again: what they match now counts as done)
+        st = {"uidvalidity": now.get("uidvalidity"), "last": now.get("uidnext", 1) - 1, "hits": {}, "seed": True}
     else:
+        if "hits" not in st:                 # a state from before the filters ran again
+            st.update(hits={}, seed=True)
         for uid in uids(user, "INBOX", st["last"] + 1):
             try:
                 msg = Message(fetch(user, "INBOX", uid), flags_of(user, "INBOX", uid))
                 if is_expanded_copy(user, msg):
                     st["last"] = uid             # an expanded message put back: filtered already
                     continue
-                p = plan(filters, msg)
+                key = message_key(msg, st, uid)
+                p = plan(filters, msg, st["hits"].get(key, ()))
                 if p:
-                    where = carry_out(user, "INBOX", uid, p)
-                    line = f"uid {uid} {one_line(msg.subject)!r}: {', '.join(p.hits)} -> {p.describe()}"
-                    if p.agent and p.expand:
-                        # the agent is asked once the message is expanded (or could not be)
-                        line += "; " + expand_step(user, where, uid, msg, agent=p.agent)
-                    elif p.agent:
-                        line += "; " + agent_step(user, where, uid if where == "INBOX" else None, msg, p.agent)
-                    elif p.expand:
-                        line += "; " + expand_step(user, where, uid, msg)
+                    line = act(user, uid, msg, p)
+                    remember(st, key, p.keys)
                     log(f"{user}: {line}")
                     write_status(user, line)
             except RuntimeError as e:
@@ -1576,10 +1593,119 @@ def process_user(user, rules):
                 write_status(user, f"uid {uid}: error: {e}")
                 break                                # try again next time
             st["last"] = uid
+    save_state(user, st)
+
+
+def load_state(user):
+    try:
+        with open(state_path(user), encoding="utf-8") as f:
+            return json.load(f)
+    except (FileNotFoundError, ValueError):
+        return None
+
+
+def save_state(user, st):
+    sp = state_path(user)
     tmp = sp + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(st, f)
     os.replace(tmp, sp)
+
+
+def act(user, uid, msg, p, again=False):
+    """Do what the filters decided for an INBOX message: the line for the log."""
+    where = carry_out(user, "INBOX", uid, p)
+    line = f"uid {uid} {one_line(msg.subject)!r}: {', '.join(p.hits)} -> {p.describe()}"
+    if again:
+        line = "again: " + line
+    agent = p.agent
+    if agent and again and msg.date and time.time() - msg.date.timestamp() > RERUN_AGENT_AGE:
+        line += f"; agent: not asked (mail older than {RERUN_AGENT_AGE // 86400} days)"
+        agent = None
+    if agent and p.expand:
+        # the agent is asked once the message is expanded (or could not be)
+        line += "; " + expand_step(user, where, uid, msg, agent=agent)
+    elif agent:
+        line += "; " + agent_step(user, where, uid if where == "INBOX" else None, msg, agent)
+    elif p.expand:
+        line += "; " + expand_step(user, where, uid, msg)
+    return line
+
+
+# ---------------------------------------------------------------- the filters again
+#
+# Every RERUN seconds the filters run again on the INBOX mail that is unread or
+# tagged To Do (Thunderbird's $label4, or a tag named todo): so a filter added
+# or changed later, a tag set by hand, or a condition that comes true with
+# time (age in days) still acts on mail that waits for the user. A filter
+# acts on a message once: the store remembers which filters acted on which
+# message (by Message-ID) and passes those by, so nothing is copied, answered
+# or expanded twice, and what the user undid (read, a tag) stays undone. A
+# filter given other actions counts as new. Mail that was there when the
+# filters came, or before this was added, counts as done for the filters of
+# that time. The agent is not asked about mail older than RERUN_AGENT_AGE.
+
+RERUN = float(os.environ.get("MAILHUB_RULES_RERUN", "900"))
+RERUN_MAX = 500                       # messages a user's pass looks at (the newest)
+RERUN_AGENT_AGE = 2 * 86400
+TODO_TAGS = ("$label4", "todo")
+HITS_KEEP = 5000
+
+
+def message_key(msg, st, uid):
+    return msg.header("Message-ID").strip() or f"uid {st.get('uidvalidity')}/{uid}"
+
+
+def remember(st, key, fkeys):
+    if not fkeys:
+        return
+    hits = st.setdefault("hits", {})
+    hits[key] = sorted(set(hits.pop(key, [])) | set(fkeys))
+    while len(hits) > HITS_KEEP:
+        hits.pop(next(iter(hits)))
+
+
+def waiting(user, last):
+    """INBOX uids up to last that are unread or tagged To Do."""
+    q = ["("] + ["UNSEEN"] + sum((["OR", "KEYWORD", t] for t in TODO_TAGS), []) + [")"]
+    out = doveadm("search", "-u", user, "mailbox", "INBOX", "uid", f"1:{last}", *q, check=False).stdout.decode()
+    return sorted({int(l.split()[1]) for l in out.splitlines() if len(l.split()) == 2 and l.split()[1].isdigit()})
+
+
+def rerun_user(user, rules):
+    """Run the filters again on the user's waiting INBOX mail."""
+    filters = rules.get(user)
+    st = load_state(user)
+    if not filters or not st or not st.get("last"):
+        return
+    try:
+        if status(user).get("uidvalidity") != st.get("uidvalidity"):
+            return                              # the next process_user starts afresh
+    except RuntimeError:
+        return
+    seed = st.get("seed") or "hits" not in st
+    st.setdefault("hits", {})
+    for uid in waiting(user, st["last"])[-RERUN_MAX:]:
+        try:
+            msg = Message(fetch(user, "INBOX", uid), flags_of(user, "INBOX", uid))
+            key = message_key(msg, st, uid)
+            p = plan(filters, msg, st["hits"].get(key, ()))
+            if not p:
+                continue
+            if seed:
+                remember(st, key, p.keys)
+                continue
+            remember(st, key, p.keys)           # first: if acting fails half-way, it is not repeated
+            save_state(user, st)
+            line = act(user, uid, msg, p, again=True)
+            log(f"{user}: {line}")
+            write_status(user, line)
+        except RuntimeError as e:
+            log(f"{user}: again: uid {uid}: {e}")
+            write_status(user, f"again: uid {uid}: error: {e}")
+            break
+    st.pop("seed", None)
+    save_state(user, st)
 
 
 def inbox_stamp(user):
@@ -1595,18 +1721,27 @@ def inbox_stamp(user):
 
 def serve():
     rules = Rules()
-    seen, last_full = {}, 0
-    log("watching the users' INBOX")
+    seen, last_full, last_rerun = {}, 0, 0
+    log("watching the users' INBOX" + (f"; the filters run again every {RERUN:g} s on unread and To Do mail"
+                                         if RERUN > 0 else ""))
     while True:
         full = time.time() - last_full > 60
+        again = RERUN > 0 and time.time() - last_rerun > RERUN
         for user in users():
             stamp = inbox_stamp(user)
-            if full or seen.get(user) != stamp or rules_changed(rules, user):
+            if full or again or seen.get(user) != stamp or rules_changed(rules, user):
                 try:
                     process_user(user, rules)
                 except Exception as e:                # one user's trouble must not stop the rest
                     log(f"{user}: {e!r}")
                 seen[user] = stamp
+            if again:
+                try:
+                    rerun_user(user, rules)
+                except Exception as e:
+                    log(f"{user}: again: {e!r}")
+        if again:
+            last_rerun = time.time()
         try:
             agent_results()
         except Exception as e:
@@ -1660,6 +1795,7 @@ def cmd_test(user, mailbox, limit, apply_too, show_all):
     if limit:
         found = found[-limit:]
     counts = {}
+    st = load_state(user) if apply_too else None
     for uid in found:
         msg = Message(fetch(user, mailbox, uid), flags_of(user, mailbox, uid), mailbox)
         p = plan(filters, msg)
@@ -1670,6 +1806,10 @@ def cmd_test(user, mailbox, limit, apply_too, show_all):
                   + (f"{', '.join(p.hits)} -> {p.describe()}" if p else "no filter"))
         if p and apply_too:
             carry_out(user, mailbox, uid, p)
+            if st is not None:                  # the filters running again pass it by
+                remember(st, message_key(msg, st, uid), p.keys)
+    if st is not None:
+        save_state(user, st)
     print(f"{len(found)} messages; " + (", ".join(f"{n} x {h}" for h, n in sorted(counts.items(), key=lambda x: -x[1]))
                                          or "no filter hit"))
     return 0
@@ -1682,6 +1822,8 @@ def main():
     sub.add_parser("export", help="write the spool's filters/ for the desktop's Thunderbird once")
     c = sub.add_parser("check")
     c.add_argument("file")
+    r = sub.add_parser("rerun", help="run the filters again on unread and To Do INBOX mail now")
+    r.add_argument("user", nargs="*")
     for name in ("test", "apply"):
         t = sub.add_parser(name)
         t.add_argument("user")
@@ -1696,6 +1838,10 @@ def main():
         export_filters(refresh_folders=True)
     elif a.cmd == "check":
         sys.exit(cmd_check(a.file))
+    elif a.cmd == "rerun":
+        rules = Rules()
+        for user in a.user or users():
+            rerun_user(user, rules)
     else:
         sys.exit(cmd_test(a.user, a.mailbox, a.limit, a.cmd == "apply", getattr(a, "all", False)))
 

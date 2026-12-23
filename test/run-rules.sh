@@ -113,6 +113,15 @@ ok(p.hits == ["Boss copy", "Stop here"] and "$label1" not in p.add, "Stop execut
 p = plan(["From: a@x.com", "Subject: big"], body="x" * 60000)
 ok(p.hits == ["Big"] and "$label1" in p.add, "size in KB")
 ok(plan(["From: a@x.com", "Subject: anything"]).hits == [], "manual-only and disabled filters do not run on new mail")
+msg = m(["From: boss@example.com", "Subject: plans", "X-Stop: yes"], body="x" * 60000)
+p = R.plan(fs, msg, done={by["Boss copy"].key})
+ok(p.hits == ["Stop here"] and p.passed == ["Boss copy"] and not p.copies and "\\Flagged" not in p.add,
+   "a filter that acted before is passed by when the filters run again")
+p = R.plan(fs, m(["From: Cheap Pills <x@spam.example>", "Subject: big"], body="x" * 60000), done={by["Junk by regex"].key})
+ok(p.hits == [] and p.passed == ["Junk by regex"], "(and still ends the filtering where it moved the message)")
+import copy
+f2 = copy.deepcopy(by["Boss copy"]); f2.actions[0][1] = "imap://kc@mail.example.com/Elsewhere"
+ok(f2.key != by["Boss copy"].key and R.Filter("Boss copy").key != by["Boss copy"].key, "a filter given other actions counts as new")
 ok(R.address_op("doesn't contain", [("A", "a@x.com"), ("B", "b@y.com")], "y.com") is False
    and R.address_op("doesn't contain", [("A", "a@x.com")], "y.com") is True, "a negative address test holds only for all")
 print("ALL PASS" if not fail else "SOME FAILED")
@@ -129,7 +138,7 @@ podman rm -f -t 2 $P-store >/dev/null 2>&1
 mkdir -p "$T/hub/rules"
 printf 'kc:{PLAIN}%s:5000:5000::/srv/mail/kc::\n' "$(head -c 12 /dev/urandom | base64)" > "$T/hub/users"
 printf 'other:{PLAIN}%s:5000:5000::/srv/mail/other::\n' "$(head -c 12 /dev/urandom | base64)" >> "$T/hub/users"
-podman run -d --name $P-store -v "$T/hub:/etc/mailhub:z" localhost/mailhub-store:dev >/dev/null
+podman run -d --name $P-store -e MAILHUB_RULES_RERUN=3 -v "$T/hub:/etc/mailhub:z" localhost/mailhub-store:dev >/dev/null
 deliver() { # subject from [extra header]
   podman exec -i $P-store python3 -c '
 import smtplib, sys
@@ -198,5 +207,35 @@ podman exec $P-store mailhub-rules apply kc INBOX >/dev/null
 [ "$(n INBOX all)" = 2 ] && [ "$(n zzz-trash/filtered all)" = 2 ] && ok "mailhub-rules apply files the mail that was there" || bad "apply"
 podman exec $P-store test ! -e /srv/mail/other && ok "a user without filters is not touched (no mailbox made)" \
   || bad "the engine touched a user without filters"
+
+# the filters run again (every 3 s here) on unread and To Do mail in the INBOX
+sleep 7
+[ "$(n Boss all)" = 2 ] && [ "$(n INBOX all)" = 2 ] && ok "running again, a filter does not act twice on a message (no second copy)" \
+  || bad "again: Boss $(n Boss all), INBOX $(n INBOX all); $(tail -3 "$T/hub/rules/kc.log")"
+podman exec $P-store doveadm flags add -u kc '\Seen' mailbox INBOX subject plans
+cat >> "$T/hub/rules/kc.dat" <<'RULES'
+name="Later"
+enabled="yes"
+type="17"
+action="Move to folder"
+actionValue="imap://kc@mail.example.com/Later"
+condition="AND (subject,contains,special)"
+name="Boss again"
+enabled="yes"
+type="17"
+action="Move to folder"
+actionValue="imap://kc@mail.example.com/Boss2"
+condition="AND (from,is,boss@example.com)"
+RULES
+wait_for 15 sh -c "[ \"\$(podman exec $P-store doveadm search -u kc mailbox Later all 2>/dev/null | wc -l)\" = 1 ]" \
+  && ok "a filter added later acts on unread mail in the INBOX" || bad "later: $(tail -3 "$T/hub/rules/kc.log")"
+sleep 4
+[ "$(n INBOX subject plans)" = 1 ] && ok "(but not on mail that was read)" || bad "read mail was filtered again"
+podman exec $P-store doveadm flags add -u kc '$label4' mailbox INBOX subject plans
+wait_for 15 sh -c "[ \"\$(podman exec $P-store doveadm search -u kc mailbox Boss2 all 2>/dev/null | wc -l)\" = 1 ]" \
+  && [ "$(n Boss all)" = 2 ] && ok "or once it is tagged To Do (and the filter that acted on it before does not act again)" \
+  || bad "to do: Boss2 $(n Boss2 all), Boss $(n Boss all); $(tail -3 "$T/hub/rules/kc.log")"
+grep -q "again: uid .*'plans': Boss again -> move to Boss2" "$T/hub/rules/kc.log" && ok "the log says the filters ran again" \
+  || bad "log: $(tail -3 "$T/hub/rules/kc.log")"
 [ $fail = 0 ] && echo "ALL PASS" || { echo "SOME FAILED"; podman logs $P-store 2>&1 | grep -i rules | tail -10; }
 exit $fail

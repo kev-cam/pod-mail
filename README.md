@@ -77,8 +77,17 @@ run here (JavaScript actions, address-book conditions, Thunderbird's own
 Reply and Forward: replies come from the agent, below) is listed on the page and by `mailhub-rules check FILE`; such a
 condition never matches. `mailhub-rules test USER [MAILBOX]` shows what the
 filters would do to the mail there without changing it, and `mailhub-rules
-apply USER [MAILBOX]` runs them on it (Thunderbird's Run Filters on Folder). A user without
-filters is never touched. A user pulled one way from a server
+apply USER [MAILBOX]` runs them on it (Thunderbird's Run Filters on Folder).
+Every 15 minutes (`MAILHUB_RULES_RERUN`, seconds; 0 turns it off;
+`mailhub-rules rerun` does it at once) the filters run again on the INBOX
+mail that is unread or tagged To Do, so a filter added or changed later, a
+tag set by hand or an age condition that comes true still acts on mail
+waiting for the user. A filter acts on a message once: the store remembers
+which filters acted on which message, so nothing is copied, expanded or
+answered twice, and what the user undid stays undone; a filter given other
+actions counts as new. Mail that was there when the filters came counts as
+done for the filters of that time, and the agent is not asked about mail
+older than two days. A user without filters is never touched. A user pulled one way from a server
 (`direction = "pull"`) should not have filters here: the pull undoes what
 they do.
 

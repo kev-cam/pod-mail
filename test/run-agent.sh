@@ -57,7 +57,7 @@ EOF
 
 echo "== start"
 podman network create $NET >/dev/null
-podman run -d --name $P-store --network $NET --network-alias store -v "$T/hub:/etc/mailhub:z" \
+podman run -d --name $P-store --network $NET --network-alias store -e MAILHUB_RULES_RERUN=3 -v "$T/hub:/etc/mailhub:z" \
   -v $P-spool:/var/spool/mailhub localhost/mailhub-store:dev >/dev/null
 podman run -d --name $P-desktop --network $NET -v "$T/keys:/etc/mailhub-ssh:ro,z" -v "$T/setup:/etc/mailhub-setup:ro,z" \
   -v "$T/relay:/etc/mailhub-relay:ro,z" -v $P-home:/home/tb -v $P-spool:/var/spool/mailhub -v "$T/fake:/fake:z" \
@@ -164,6 +164,8 @@ wait_for 20 logged "agent: not set up for this user" other && ok "a user without
   || bad "other: $(cat "$T/hub/rules/other.log" 2>&1)"
 st | grep -q '"signed_in": true' && st | grep -q '"email": "owner@example.com"' && ok "the status shows the sign-in" || bad "status: $(st)"
 sverr=$(podman logs $P-store 2>&1 | grep -i 'sieve' | grep -i error | head -2)
+! grep -q "again: " "$T/hub/rules/sg.log" && ok "the filters running again (every 3 s here) asked the agent nothing twice" \
+  || bad "again: $(grep 'again: ' "$T/hub/rules/sg.log" | head -3)"
 [ -z "$sverr" ] && ok "deliveries run the global Sieve script without errors (it is compiled at start)" || bad "sieve: $sverr"
 
 [ $fail = 0 ] && echo "ALL PASS" || { echo "SOME FAILED"; podman logs $P-store 2>&1 | grep -i -e rules -e agent | tail -10; podman logs $P-desktop 2>&1 | grep agent | tail -10; }
