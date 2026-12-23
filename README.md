@@ -375,8 +375,8 @@ from anywhere with an Xpra client over ssh:
     xpra attach ssh://tb@127.0.0.1:2222/                                # on the host
     xpra attach ssh://tb@127.0.0.1:2222/ --ssh="ssh -J dkc@host"        # from elsewhere
 
-- The only login is `tb`, by ssh key only (no passwords, no root, no
-  forwarding). The keys are the hub's own list,
+- The login is `tb`, by ssh key only (no passwords, no root, no
+  forwarding), and `signin` for admin sign-in links (below). The keys are the hub's own list,
   `SITE/desktop-keys/authorized_keys`, managed under *Desktop keys* in the
   admin interface (which shows SHA256 fingerprints and refuses private keys,
   keys with options and RSA under 2048 bits). The directory is mounted
@@ -387,6 +387,24 @@ from anywhere with an Xpra client over ssh:
   with options is skipped; `MAILHUB_LOCAL_KEYS` names other files, or
   `none`). A key removed in the admin interface is listed in
   `desktop-keys/removed` and not copied in again.
+- The same keys sign in to the admin pages without a password, in two ways,
+  each on unless turned off under *Desktop keys* (`trust_desktop` and
+  `ssh_signin` in `admin.toml`). Such a sign-in is as the first admin
+  listed in `admin.toml` that is a mail user.
+  - **Trust the desktop:** a page opened in the desktop (its Chromium or
+    Firefox) is signed in at once: the way into the desktop was a key.
+    Anything running there (Thunderbird, the mail agent, a web page) can
+    then reach the admin pages too; turn it off if that matters.
+  - **A one-time link over ssh:**
+    `ssh -p 2222 -L 8080:admin:8080 signin@HOST` with a desktop key prints
+    a link to <http://127.0.0.1:8080/>, good once for five minutes, and
+    keeps that tunnel to the admin pages open until Ctrl-C. The `signin`
+    login runs only that (no shell, forwarding to `admin:8080` only); the
+    key that signs the links is in `SITE/setup/ssh-link.key`, which in the
+    desktop only `signin` can read, not `tb`. The link names the key that
+    made it, and stops working when that key is removed.
+  The *Desktop keys* page lists the keys by their comment (who they are),
+  with each one's last sign-in by link, and the `ssh` command for this hub.
 - sshd's per-source penalties are off: behind rootless Podman's port
   forwarding every client has the same address, so one client's failures
   would lock everyone out.

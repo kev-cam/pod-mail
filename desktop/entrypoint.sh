@@ -26,8 +26,18 @@ rm -rf /home/tb/.xpra/* /run/user/1000/xpra
 # While no admin can sign in, the admin service keeps a one-time setup key
 # (mode 600, so tb cannot read the mount): keep a copy tb can read, for the
 # "Mail hub admin" launcher, which opens the setup link in Firefox.
+# The same for the key that signs one-time admin sign-in links (the "signin"
+# ssh login, mailhub-signin): readable by signin only, gone while the admin
+# has those links turned off.
+install -d -o signin -g signin -m 700 /run/mailhub-signin
 (
   while :; do
+    if [ -s /etc/mailhub-setup/ssh-link.key ]; then
+      cmp -s /etc/mailhub-setup/ssh-link.key /run/mailhub-signin/key \
+        || install -o signin -g signin -m 400 /etc/mailhub-setup/ssh-link.key /run/mailhub-signin/key
+    else
+      rm -f /run/mailhub-signin/key
+    fi
     if [ -s /etc/mailhub-setup/token ]; then
       cmp -s /etc/mailhub-setup/token /run/user/1000/mailhub-setup-token \
         || install -o tb -g tb -m 600 /etc/mailhub-setup/token /run/user/1000/mailhub-setup-token

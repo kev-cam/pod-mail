@@ -2,7 +2,7 @@
 Port 22
 HostKey /etc/ssh/keys/ssh_host_ed25519_key
 HostKey /etc/ssh/keys/ssh_host_rsa_key
-AllowUsers tb
+AllowUsers tb signin
 PermitRootLogin no
 PasswordAuthentication no
 KbdInteractiveAuthentication no
@@ -27,3 +27,13 @@ Subsystem sftp internal-sftp
 # address, so per-source penalties (OpenSSH 9.8+) would let one client's
 # failed attempts lock everyone out. Sign-in is by key only.
 PerSourcePenalties no
+
+# signin (the same desktop keys, while the admin's ssh_signin is on): prints a
+# one-time admin sign-in link, and forwards to the admin pages only.
+Match User signin
+    ForceCommand /usr/local/bin/mailhub-signin
+    ExposeAuthInfo yes
+    AllowTcpForwarding local
+    PermitOpen admin:8080
+    PermitTTY no
+    X11Forwarding no

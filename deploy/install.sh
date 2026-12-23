@@ -300,6 +300,8 @@ After=$N-store.service
 Image=$DIMG
 ContainerName=$N-desktop
 Network=$N.network
+# the admin service knows the desktop by this name (trust_desktop)
+NetworkAlias=desktop
 Volume=$SITE/desktop-keys:/etc/mailhub-ssh:ro,z
 Volume=$SITE/setup:/etc/mailhub-setup:ro,z
 Volume=$SITE/relay:/etc/mailhub-relay:ro,z

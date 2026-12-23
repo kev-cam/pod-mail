@@ -48,6 +48,8 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/* \
  && useradd -u 1000 -m -d /home/tb -s /bin/bash tb \
  && usermod -p '*' tb \
+ && useradd -u 1001 -M -d /nonexistent -s /bin/sh signin \
+ && usermod -p '*' signin \
  && rm -f /etc/ssh/ssh_host_*
 COPY sshd_config /etc/ssh/sshd_config
 COPY authorized-keys.sh /usr/local/sbin/mailhub-authorized-keys
@@ -65,6 +67,7 @@ COPY browser.sh /usr/local/bin/mailhub-browser
 COPY expand/ /usr/local/lib/mailhub/expand/
 COPY agent.py /usr/local/bin/mailhub-agent
 COPY claude-login.sh /usr/local/bin/mailhub-claude-login
+COPY signin.py /usr/local/bin/mailhub-signin
 COPY --from=claude /claude /usr/local/bin/claude
 COPY --from=build /src/libmailhub-tbwatch.so /usr/local/lib/mailhub/libmailhub-tbwatch.so
 COPY --from=build /src/mailhub-send.xpi /usr/local/lib/mailhub/addons/mailhub-send@pod-mail.xpi
@@ -75,7 +78,7 @@ COPY mailhub-claude.desktop /usr/share/applications/mailhub-claude.desktop
 COPY chromium-policy.json /etc/chromium/policies/recommended/mailhub.json
 RUN chmod 644 /etc/chromium/policies/recommended/mailhub.json && chmod 755 /usr/local/sbin/mailhub-authorized-keys /usr/local/bin/mailhub-desktop /usr/local/bin/mailhub-thunderbird /usr/local/bin/mailhub-admin-ui \
       /usr/local/bin/mailhub-relay-apply /usr/local/bin/mailhub-tbwatch /usr/local/bin/mailhub-tbsend /usr/local/bin/mailhub-tbfilters /usr/local/bin/mailhub-expand /usr/local/bin/mailhub-browser \
-      /usr/local/bin/mailhub-agent /usr/local/bin/mailhub-claude-login /usr/local/bin/claude \
+      /usr/local/bin/mailhub-agent /usr/local/bin/mailhub-claude-login /usr/local/bin/claude /usr/local/bin/mailhub-signin \
  && chmod 644 /usr/local/lib/mailhub/libmailhub-tbwatch.so /usr/local/lib/mailhub/addons/*.xpi /usr/local/lib/mailhub/expand/* \
  && chmod 644 /etc/ssh/sshd_config /etc/xpra/conf.d/99-mailhub.conf /etc/xdg/mimeapps.list \
       /usr/share/applications/mailhub-admin.desktop /usr/share/applications/mailhub-claude.desktop

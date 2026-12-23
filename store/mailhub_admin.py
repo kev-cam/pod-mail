@@ -47,7 +47,9 @@ import glob
 import fcntl
 import getpass
 import hashlib
+import hmac
 import html
+import socket
 import http.server
 import imaplib
 import json
@@ -98,6 +100,14 @@ KEY_TYPES = ("ssh-ed25519", "ssh-rsa", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp3
 KEYS_HEADER = ("# ssh keys for the pod-mail Thunderbird desktop (user tb). Managed by the\n"
                "# admin UI (Desktop keys) and deploy/install.sh, which copies in local keys.\n")
 SESSION_SECONDS = 8 * 3600
+# Sign-in without a password (admin.toml, both on unless set to false):
+#   trust_desktop  a page opened in the Thunderbird desktop (whose way in is
+#                  a desktop ssh key) is signed in as the hub's admin
+#   ssh_signin     "ssh -p PORT -L 8080:admin:8080 signin@HOST" with a desktop
+#                  key prints a one-time link (and keeps that tunnel open)
+SIGNIN_OPTS = ("trust_desktop", "ssh_signin")
+DESKTOP_HOST = os.environ.get("MAILHUB_DESKTOP_HOST", "desktop")   # its name on the hub's network
+LINK_SECONDS = 300
 
 
 # ---------------------------------------------------------------- site files
@@ -113,6 +123,7 @@ class Site:
         self.lockfile = os.path.join(root, ".admin.lock")
         self.setup_path = os.path.join(root, "setup", "token")
         self.default_marker = os.path.join(root, "setup", "default-admin")
+        self.link_key_path = os.path.join(root, "setup", "ssh-link.key")
         self.keys_dir = os.path.join(root, "desktop-keys")
         self.keys_path = os.path.join(self.keys_dir, "authorized_keys")
         self.removed_path = os.path.join(self.keys_dir, "removed")
@@ -456,6 +467,58 @@ class Site:
         except FileNotFoundError:
             pass
 
+    # --- sign-in by desktop key (admin.toml: trust_desktop, ssh_signin)
+    def signin_opts(self):
+        cfg = self.admin_cfg()
+        return {k: cfg.get(k, True) is not False for k in SIGNIN_OPTS}
+
+    def set_admin_option(self, key, value):
+        """Set a top-level key = value in admin.toml, keeping the rest of the file."""
+        path = os.path.join(self.root, "admin.toml")
+        line = f"{key} = {toml_value(value)}"
+        text = "".join(self._lines_keep(path))
+        new, n = re.subn(rf"(?m)^{re.escape(key)}\s*=.*$", line, text, count=1)
+        if not n:
+            new = line + "\n" + text        # the top of the file is always top-level
+        tomllib.loads(new)
+        self.write_atomic(path, new)
+
+    def link_key(self, create=True):
+        """The key that signs the one-time sign-in links made over ssh by the
+        desktop's signin login (mode 600: the desktop's root reads it; its tb
+        does not)."""
+        try:
+            with open(self.link_key_path, encoding="ascii") as f:
+                k = f.read().strip()
+            if k:
+                return k
+        except FileNotFoundError:
+            pass
+        if not create:
+            return None
+        k = secrets.token_hex(32)
+        os.makedirs(os.path.dirname(self.link_key_path), mode=0o700, exist_ok=True)
+        self.write_atomic(self.link_key_path, k + "\n", mode=0o600)
+        return k
+
+    def drop_link_key(self):
+        try:
+            os.unlink(self.link_key_path)
+        except FileNotFoundError:
+            pass
+
+    def sync_link_key(self):
+        if self.signin_opts()["ssh_signin"]:
+            self.link_key()
+        else:
+            self.drop_link_key()
+
+    def key_admin(self):
+        """The admin a desktop or ssh-key sign-in becomes: the first one listed
+        in admin.toml that is a mail user."""
+        users = set(self.users())
+        return next((a for a in (x.lower() for x in self.admin_cfg().get("admins", [])) if a in users), None)
+
     def add_admin(self, name):
         """Add name to the admins list in admin.toml (its one-line admins = [...],
         or a new line)."""
@@ -587,6 +650,31 @@ def parse_key(line):
 def fingerprint(b64):
     digest = hashlib.sha256(base64.b64decode(b64)).digest()
     return "SHA256:" + base64.b64encode(digest).decode().rstrip("=")
+
+
+def _link_sig(key, payload):
+    mac = hmac.new(key.encode(), b"mailhub-signin\0" + payload.encode(), hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(mac).decode().rstrip("=")
+
+
+def make_link_token(key, fp, now=None, seconds=LINK_SECONDS):
+    """NONCE.EXPIRY.FINGERPRINT.SIG, all URL-safe (desktop/signin.py makes the same)."""
+    fpb = fp.removeprefix("SHA256:").replace("+", "-").replace("/", "_")
+    payload = f"{secrets.token_urlsafe(16)}.{int((now or time.time()) + seconds)}.{fpb}"
+    return payload + "." + _link_sig(key, payload)
+
+
+def check_link_token(key, tok, now=None):
+    """-> (nonce, expiry, fingerprint); ValueError if it is not one of ours or is out of date."""
+    parts = tok.split(".")
+    if len(parts) != 4 or not key:
+        raise ValueError("not a sign-in link")
+    nonce, exp, fpb, sig = parts
+    if not hmac.compare_digest(sig, _link_sig(key, f"{nonce}.{exp}.{fpb}")):
+        raise ValueError("not a sign-in link")
+    if not exp.isdigit() or int(exp) < (now or time.time()):
+        raise ValueError("this sign-in link has expired: make a new one")
+    return nonce, int(exp), "SHA256:" + fpb.replace("-", "+").replace("_", "/")
 
 
 def toml_value(v):
@@ -1061,12 +1149,18 @@ class Sessions:
         self.s = {}           # sid -> {user, csrf, until}
         self.fails = {}       # ip -> [times]
 
-    def new(self, user, default_pw=False):
+    def new(self, user, default_pw=False, via=""):
         sid, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(24)
         with self.lock:
             self.s[sid] = {"user": user, "csrf": csrf, "until": time.time() + SESSION_SECONDS,
-                           "default_pw": default_pw}
+                           "default_pw": default_pw, "via": via}
         return sid
+
+    def drop_via(self, via):
+        """End the sessions made a given way (trust_desktop turned off)."""
+        with self.lock:
+            for sid in [k for k, v in self.s.items() if v.get("via") == via]:
+                del self.s[sid]
 
     def password_changed(self, user):
         with self.lock:
@@ -1104,9 +1198,39 @@ class App:
         self.store_host, self.store_port = store_host, store_port
         self.secure_cookie = secure_cookie
         self.sessions = Sessions()
+        self.lock = threading.Lock()
+        self.used_links = {}          # nonce -> expiry: a link works once
+        self.desktop_ips = (0.0, set())
+        self.last_signin = {}         # key fingerprint -> time of its last sign-in here
 
     def admins(self):
         return [a.lower() for a in self.site.admin_cfg().get("admins", [])]
+
+    def desktop_addresses(self):
+        """The desktop container's addresses on the hub's network (looked up
+        again after 15 s: a restarted container may get another)."""
+        if not os.environ.get("MAILHUB_DESKTOP"):
+            return set()
+        with self.lock:
+            when, ips = self.desktop_ips
+            if time.time() - when < 15:
+                return ips
+        try:
+            ips = {ai[4][0] for ai in socket.getaddrinfo(DESKTOP_HOST, None, proto=socket.IPPROTO_TCP)}
+        except OSError:
+            ips = set()
+        with self.lock:
+            self.desktop_ips = (time.time(), ips)
+        return ips
+
+    def use_link(self, nonce, exp):
+        now = time.time()
+        with self.lock:
+            self.used_links = {n: e for n, e in self.used_links.items() if e >= now}
+            if nonce in self.used_links:
+                return False
+            self.used_links[nonce] = exp
+            return True
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -1125,6 +1249,52 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if k == "mhadmin":
                 return v, self.app.sessions.get(v)
         return None, None
+
+    def client_ip(self):
+        return self.client_address[0].removeprefix("::ffff:")
+
+    def from_desktop(self):
+        return self.client_ip() in self.app.desktop_addresses()
+
+    def key_signin(self, via, where, note=None):
+        """Sign in as the hub's admin without a password (the desktop, or an
+        ssh-key link). False if there is no admin to be."""
+        site = self.app.site
+        user = site.key_admin()
+        if not user:
+            return False
+        default_pw = user == DEFAULT_ADMIN and site.default_admin_waiting()
+        sid = self.app.sessions.new(user, default_pw, via)
+        log.info("sign-in %s from %s by %s", user, self.client_ip(), via)
+        cookie = f"mhadmin={sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_SECONDS}"
+        if self.app.secure_cookie:
+            cookie += "; Secure"
+        if note:
+            where += ("&" if "?" in where else "?") + urllib.parse.urlencode({"k": "ok", "m": note})
+        self.redirect(where, [("Set-Cookie", cookie)])
+        return True
+
+    def ssh_signin(self):
+        site, q = self.app.site, self.query()
+        if self.app.sessions.throttled(self.client_ip()):
+            return self.login_page(("err", "Too many failed sign-ins; wait ten minutes."), 429)
+        try:
+            if not site.signin_opts()["ssh_signin"]:
+                raise ValueError("Sign-in links over ssh are turned off on this hub.")
+            nonce, exp, fp = check_link_token(site.link_key(create=False), q.get("t", ""))
+            keys = {fingerprint(b): c for _, b, c in site.desktop_keys()}
+            if fp not in keys:
+                raise ValueError("the key that made this link is no longer a desktop key")
+            if not self.app.use_link(nonce, exp):
+                raise ValueError("this sign-in link was used already: make a new one")
+        except ValueError as e:
+            self.app.sessions.failed(self.client_ip())
+            log.info("ssh sign-in link refused from %s: %s", self.client_ip(), e)
+            return self.login_page(("err", str(e)), 403)
+        self.app.last_signin[fp] = time.time()
+        who = keys[fp] or fp
+        if not self.key_signin(f"ssh key {who}", "/users", f"Signed in with the desktop key {who}."):
+            return self.login_page(("err", "No admin can sign in yet."), 403)
 
     def send(self, code, body, ctype="text/html; charset=utf-8", headers=()):
         data = body.encode()
@@ -1233,12 +1403,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         path = urllib.parse.urlsplit(self.path).path
         sid, sess = self.session()
-        if path == "/login":
-            return self.login_page()
         if path == "/show-password.js":
             return self.send(200, SHOW_JS, "text/javascript; charset=utf-8")
         if path == "/setup":
             return self.first_admin_page(self.query().get("token", ""))
+        if path == "/ssh-signin":
+            return self.ssh_signin()
+        if not sess and self.app.site.signin_opts()["trust_desktop"] and self.from_desktop() \
+                and not (path == "/login" and self.query().get("out")):
+            # the desktop is trusted: its way in was a desktop ssh key
+            if self.key_signin("the desktop", "/users" if path in ("/", "/login") else self.path):
+                return
+        if path == "/login":
+            return self.login_page()
         if not sess:
             return self.redirect("/login")
         if path == "/password":
@@ -1327,6 +1504,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                   "/agent/draft": lambda: self.agent_draft(f),
                   "/agent/rule-delete": lambda: self.agent_rule_delete(f),
                   "/keys/add": lambda: self.key_add(f),
+                  "/keys/signin": lambda: self.signin_save(f, sess),
                   "/keys/delete": lambda: self.key_delete(f)}
         if path not in routes:
             return self.send(404, "not found", "text/plain")
@@ -1341,12 +1519,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.app.site.setup_token()          # (made if missing)
             msg = msg or ("err", "No admin can sign in yet. Open the setup link that deploy/install.sh "
                                  "printed (it is also in the admin service's log).")
-        self.page("Sign in", """<h1>Sign in</h1><form method=post action="/login"><fieldset>
+        extra = ""
+        opts = self.app.site.signin_opts()
+        if self.query().get("out") and opts["trust_desktop"] and self.from_desktop():
+            extra += '<p>Signed out. This is the hub\'s desktop, which is trusted: <a href="/users">sign in again</a>.</p>'
+        cmd = self.signin_command()
+        if cmd and opts["ssh_signin"]:
+            extra += (f"<p>With a desktop ssh key, no password is needed: run</p><pre>{esc(cmd)}</pre>"
+                      "<p class=muted>It prints a one-time sign-in link and keeps the way to these pages open "
+                      "while it runs; open the link on the machine you ran it on.</p>")
+        self.page("Sign in", f"""<h1>Sign in</h1><form method=post action="/login"><fieldset>
 <label><span>Mail user</span><input type=text name=user autofocus autocomplete=username></label>
 <label><span>Password</span><input type=password name=password autocomplete=current-password></label>
 <button>Sign in</button></fieldset></form>
-<p class=muted>Use your mail login. Only users listed as admins in admin.toml can sign in.</p>""",
+<p class=muted>Use your mail login. Only users listed as admins in admin.toml can sign in.</p>{extra}""",
                   msg=msg, code=code)
+
+    @staticmethod
+    def signin_command():
+        """The ssh command that makes a one-time sign-in link, or None without a desktop."""
+        addr = os.environ.get("MAILHUB_DESKTOP", "")
+        if not addr:
+            return None
+        host, _, port = addr.rpartition(":")
+        if host in ("", "0.0.0.0", "[::]"):
+            host = "HOST"
+        return f"ssh -p {port} -L 8080:admin:8080 signin@{host}"
 
     def login(self, f):
         ip = self.client_address[0]
@@ -1437,7 +1635,7 @@ a mail user (a mail login, never a system account), and signs in here with this 
 
     def logout(self, sid):
         self.app.sessions.drop(sid)
-        self.redirect("/login", [("Set-Cookie", "mhadmin=; Path=/; Max-Age=0")])
+        self.redirect("/login?out=1", [("Set-Cookie", "mhadmin=; Path=/; Max-Age=0")])
 
     # --- users
     def users_page(self, sess):
@@ -2540,22 +2738,46 @@ each account is added with its own password here, which the fetcher keeps.</p>
     def keys_page(self, sess):
         csrf = esc(sess["csrf"])
         rows = ""
-        for kt, b64, comment in self.app.site.desktop_keys():
+        site = self.app.site
+        opts = site.signin_opts()
+        for kt, b64, comment in site.desktop_keys():
             fp = fingerprint(b64)
-            rows += f"""<tr><td><code>{esc(fp)}</code></td><td>{esc(kt)}</td><td>{esc(comment) or '<span class=muted>none</span>'}</td><td>
+            last = self.app.last_signin.get(fp)
+            seen = (time.strftime("%Y-%m-%d %H:%M", time.localtime(last)) if last
+                    else '<span class=muted>not since the admin service started</span>')
+            rows += f"""<tr><td>{esc(comment) or '<span class=muted>no comment</span>'}</td><td><code>{esc(fp)}</code></td><td>{esc(kt)}</td><td>{seen}</td><td>
 <form method=post action="/keys/delete" class=inline><input type=hidden name=csrf value="{csrf}">
 <input type=hidden name=fp value="{esc(fp)}"> <label class=inline><input type=checkbox name=confirm value=yes> sure</label>
 <button>Remove</button></form></td></tr>"""
         addr = os.environ.get("MAILHUB_DESKTOP", "")
         attach = (f"<p>To connect: <code>xpra attach ssh://tb@{esc(addr.rpartition(':')[0])}:{esc(addr.rpartition(':')[2])}/</code>"
                   " on the hub's host, or add <code>--ssh=\"ssh -J you@host\"</code> from elsewhere.</p>") if addr else ""
+        cmd = self.signin_command()
+        chk = lambda k: f"<input type=checkbox name={k} value=yes{' checked' if opts[k] else ''}>"
+        how = ""
+        if cmd and opts["ssh_signin"]:
+            how = (f"<p>To sign in here with one of these keys, from any machine that holds it:</p><pre>{esc(cmd)}</pre>"
+                   "<p class=muted>It prints a one-time link (good for five minutes) to open on that machine, and keeps "
+                   "the way to these pages open (local port 8080) until you end it with Ctrl-C. In the desktop's own "
+                   "browser the same link works too.</p>")
+        signin = f"""<h2>Admin sign-in with these keys</h2>
+<form method=post action="/keys/signin"><fieldset><input type=hidden name=csrf value="{csrf}">
+<label class=inline>{chk('trust_desktop')} Trust the desktop: pages opened in the Thunderbird desktop are signed in as
+<b>{esc(site.key_admin() or 'the admin')}</b> without a password</label><br>
+<label class=inline>{chk('ssh_signin')} One-time sign-in links over ssh (<code>signin@</code> with a desktop key)</label><br>
+<button>Save</button></fieldset></form>
+<p class=muted>Trusting the desktop means anything running in it (Thunderbird, the mail agent, a web page open in
+its browser) can reach these pages too. Turned off, the desktop signs in like anywhere else.</p>
+{how}"""
         body = f"""<h1>Desktop keys</h1>
-<p>These ssh keys may open the Thunderbird desktop (Xpra over ssh, as user <code>tb</code>). A change applies to the
-next sign-in; no restart. They are the desktop's own list: adding a key here does not let it into the host.</p>
+<p>These ssh keys may open the Thunderbird desktop (Xpra over ssh, as user <code>tb</code>){' and sign in to these pages' if (opts['trust_desktop'] or opts['ssh_signin']) else ''}.
+A change applies to the next sign-in; no restart. They are the desktop's own list: adding a key here does not let it into the host.</p>
 <p class=muted>Whoever holds one of these keys sees Thunderbird, and the mail accounts set up in it.
 <code>deploy/install.sh</code> copies in the host user's own public keys each time it runs, except those removed here.</p>
 {attach}
-<table><tr><th>Fingerprint</th><th>Type</th><th>Comment</th><th></th></tr>{rows or '<tr><td colspan=4>No keys: nobody can open the desktop.</td></tr>'}</table>
+<h2>Known ssh users</h2>
+<table><tr><th>Who (the key's comment)</th><th>Fingerprint</th><th>Type</th><th>Last admin sign-in by link</th><th></th></tr>{rows or '<tr><td colspan=5>No keys: nobody can open the desktop.</td></tr>'}</table>
+{signin}
 <h2>Add keys</h2><form method=post action="/keys/add"><fieldset><input type=hidden name=csrf value="{csrf}">
 <label><span>Public keys</span><textarea name=keys rows=4 cols=80 placeholder="ssh-ed25519 AAAA... you@laptop" required></textarea></label>
 <p class=muted>One per line: the contents of <code>~/.ssh/id_ed25519.pub</code> or similar. Never the private key.</p>
@@ -2573,6 +2795,23 @@ next sign-in; no restart. They are the desktop's own list: adding a key here doe
         if dupes:
             text += f" {len(dupes)} already there."
         self.flash("/keys", "ok", text)
+
+    def signin_save(self, f, sess):
+        site = self.app.site
+        want = {k: f.get(k) == "yes" for k in SIGNIN_OPTS}
+        try:
+            with site.lock():
+                for k, v in want.items():
+                    site.set_admin_option(k, v)
+                site.sync_link_key()
+        except (ValueError, OSError, tomllib.TOMLDecodeError) as e:
+            return self.flash("/keys", "err", f"cannot save: {e}")
+        if not want["trust_desktop"]:
+            self.app.sessions.drop_via("the desktop")
+        log.info("admin sign-in by %s: trust_desktop=%s ssh_signin=%s", sess["user"],
+                 want["trust_desktop"], want["ssh_signin"])
+        self.flash("/keys", "ok", "Saved: the desktop is " + ("trusted" if want["trust_desktop"] else "not trusted")
+                   + "; sign-in links over ssh are " + ("on." if want["ssh_signin"] else "off."))
 
     def key_delete(self, f):
         try:
@@ -2635,6 +2874,13 @@ def main():
         log.info("no admin can sign in yet: set one up at /setup?token=%s", site.setup_token())
     else:
         site.drop_setup_token()
+    try:
+        site.sync_link_key()          # for the desktop's signin login
+    except OSError as e:
+        log.warning("cannot write %s: %s", site.link_key_path, e)
+    opts = site.signin_opts()
+    log.info("admin sign-in without a password: desktop %s, ssh links %s",
+             "trusted" if opts["trust_desktop"] else "not trusted", "on" if opts["ssh_signin"] else "off")
     threading.Thread(target=rules_sync_loop, args=(site,), daemon=True).start()
     srv.serve_forever()
 
