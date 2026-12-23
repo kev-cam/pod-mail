@@ -961,7 +961,7 @@ def agent_after_expanding(user, pend, res, mailbox, uid):
 
 
 # Reasons not to answer that hold for site actions too
-HARD_NO = ("sent by the agent itself", "the hourly limit")
+HARD_NO = ("old mail", "sent by the agent itself", "the hourly limit")
 
 
 def site_actions_of(res):
