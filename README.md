@@ -121,6 +121,26 @@ and anything past the user's hourly limit. Each step is in
 `rules/<user>.log`, shown on the Agent page with Claude's sign-in and the
 sending status. The model (opus by default) is set per user.
 
+**Approval by email** (the store's `mailhub-rules`). With approvers set for
+a user (Agent page: "Ask for approval by email", with the time zone their
+times are in), what waits for approval (a reply, a comment on a post, a
+reply in a thread: those from one message together) is also mailed to them,
+through Thunderbird like any reply, with a token in the subject
+(`[mailhub #...]`). The approver answers in their own words: "yes", "no",
+"1 yes, 2 no", "post it at midnight", "say X instead of Y", "wait". The
+answer comes back to the user's INBOX, goes to the agent before any filter
+(Claude reads it, with no tools, and says per item: do it now, discard it,
+hold it until a time, keep it waiting, with the text changed only as asked),
+and the hub does that and tells the approver what was done. Only an answer
+from an approver that carries the token or replies to the hub's message
+counts (and not one that fails DMARC); other mail with the token is filtered
+like any mail, and automatic answers (out of office) are left alone. With no
+answer the request is sent again a day later (`MAILHUB_APPROVAL_REMIND`
+seconds; three times at most). Approving or discarding on the Agent page
+works as before and settles the request. Requests are kept in
+`/var/spool/mailhub/approvals/`. Answers are looked for in the INBOX of
+users with filters.
+
 **Sending through Thunderbird** (`desktop/tbsend.py`, `desktop/tbsend/`).
 The hub's replies go out from the desktop's Thunderbird, from the account
 the mail came in on (the one relayed to that hub user), with that account's

@@ -63,6 +63,7 @@ import time
 import tomllib
 import urllib.parse
 import urllib.request
+import zoneinfo
 
 log = logging.getLogger("mailhub-admin")
 SITE = os.environ.get("MAILHUB_SITE", "/etc/mailhub")
@@ -1954,6 +1955,9 @@ your Claude subscription; Firefox there opens for the sign-in.</span></form>'''
         dhtml = ""
         for d in drafts:
             o = d.get("original") or {}
+            if d.get("post_at"):
+                d["reason"] = (f"Held until {d.get('post_at_local')}, as {d.get('scheduled_by')} answered by email "
+                               f"(Post it / Send does it now). " + str(d.get("reason") or ""))
             if d.get("kind") == "site":
                 url = str(d.get("url") or "")
                 link = (f'<a href="{esc(url)}" target=_blank rel=noopener>{esc(url[:90])}</a>'
@@ -2013,7 +2017,17 @@ mail tagged Agent</label></p>
 <textarea name=instructions rows=10 cols=90>{esc(cfg.get('instructions', ''))}</textarea></p>
 <p>The user's own addresses (never answered): <input name=addresses size=60 value="{esc(', '.join(addrs))}"></p>
 <p>At most <input name=hourly_limit size=3 value="{esc(cfg.get('hourly_limit', 20))}"> messages an hour to the agent.
-Model: <select name=model>{mopts}</select> <button>Save</button></p></form>
+Model: <select name=model>{mopts}</select></p>
+<p>Ask for approval by email: <input name=approvers size=60 value="{esc(', '.join(cfg.get('approvers') or []))}">
+<span class=muted>(addresses; empty: only on this page)</span><br>
+Sent from <input name=approval_from size=40 value="{esc(cfg.get('approval_from', ''))}"> <span class=muted>(an
+address of the Thunderbird account relayed to {esc(user)}; empty: its first)</span>,
+times in <input name=timezone size=22 value="{esc(cfg.get('timezone') or 'UTC')}"> <span class=muted>(as
+America/Los_Angeles)</span><br>
+<span class=muted>Each thing waiting for approval is mailed to them; they answer in their own words (yes, no, post
+it at midnight, say this instead...), the agent reads the answer, does it, and tells them what was done. Without an
+answer it is sent again a day later.</span></p>
+<p><button>Save</button></p></form>
 <h3>The agent's rules</h3>{rtable}{log_html}'''
         expanding = expand_card()
         body = f"""<h1>Agent</h1>
@@ -2056,8 +2070,23 @@ desktop's Thunderbird, from the account the message came in on, and are filed in
             if len(instr) > 20000:
                 raise ValueError("the instructions are too long (20000 characters at most)")
             on = f.get("enabled") == "yes"
-            self.app.site.save_agent_cfg(user, {"enabled": on, "instructions": instr, "addresses": addrs,
-                                                "hourly_limit": limit, "model": model})
+            approvers = [a.strip().lower() for a in re.split(r"[,\s]+", f.get("approvers", "")) if a.strip()]
+            sender = f.get("approval_from", "").strip().lower()
+            for a in approvers + ([sender] if sender else []):
+                if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", a):
+                    raise ValueError(f"not an address: {a}")
+            if len(approvers) > 10:
+                raise ValueError("at most 10 approvers")
+            tz = f.get("timezone", "").strip() or "UTC"
+            try:
+                zoneinfo.ZoneInfo(tz)
+            except (zoneinfo.ZoneInfoNotFoundError, ValueError):
+                raise ValueError(f"not a time zone: {tz} (as America/Los_Angeles, Europe/London, UTC)")
+            cfg = {"enabled": on, "instructions": instr, "addresses": addrs, "hourly_limit": limit, "model": model,
+                   "approvers": approvers, "timezone": tz}
+            if sender:
+                cfg["approval_from"] = sender
+            self.app.site.save_agent_cfg(user, cfg)
         except (ValueError, OSError) as e:
             return self.flash("/agent", "err", str(e))
         log.info("agent: settings saved for %s (%s)", user, "on" if on else "off")

@@ -434,7 +434,17 @@ s, _, d = w.post("/agent/save", {"user": "sim", "enabled": "yes", "instructions"
                                  "addresses": "me.test@gmail.com, Other@X.org", "hourly_limit": "5", "model": "sonnet"})
 cfg = json.load(open(os.path.join(T, "hub", "agent", "sim.json")))
 ok("The agent answers sim" in d and cfg == {"enabled": True, "instructions": "Answer for Sim.\nSign as Sim.",
-   "addresses": ["me.test@gmail.com", "other@x.org"], "hourly_limit": 5, "model": "sonnet"}, "the agent's settings are saved")
+   "addresses": ["me.test@gmail.com", "other@x.org"], "hourly_limit": 5, "model": "sonnet", "approvers": [],
+   "timezone": "UTC"}, "the agent's settings are saved")
+s, _, d = w.post("/agent/save", {"user": "sim", "enabled": "yes", "instructions": "x", "addresses": "", "hourly_limit": "5",
+                                 "model": "sonnet", "approvers": "Boss@Example.com", "timezone": "America/Los_Angeles"})
+cfg = json.load(open(os.path.join(T, "hub", "agent", "sim.json")))
+ok(cfg.get("approvers") == ["boss@example.com"] and cfg.get("timezone") == "America/Los_Angeles"
+   and 'value="boss@example.com"' in w.req("GET", "/agent")[2], "approvers for approval by email and their time zone are saved")
+s, _, d = w.post("/agent/save", {"user": "sim", "enabled": "yes", "instructions": "x", "addresses": "", "hourly_limit": "5",
+                                 "model": "sonnet", "approvers": "boss@example.com", "timezone": "Mars/Olympus"})
+ok("not a time zone" in d and json.load(open(os.path.join(T, "hub", "agent", "sim.json"))).get("timezone") == "America/Los_Angeles",
+   "a time zone that does not exist is refused")
 s, _, d = w.post("/agent/save", {"user": "sim", "addresses": "not-an-address", "hourly_limit": "5", "model": "sonnet"})
 ok("not an address" in d and json.load(open(os.path.join(T, "hub", "agent", "sim.json")))["enabled"], "a bad address is refused")
 put("status/agent.json", {"signed_in": True, "auth": {"email": "owner@example.com", "subscriptionType": "max"},

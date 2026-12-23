@@ -48,8 +48,10 @@ import os
 import re
 import subprocess
 import sys
+import secrets
 import time
 import urllib.parse
+import zoneinfo
 
 RULES_DIR = os.environ.get("MAILHUB_RULES_DIR", "/etc/mailhub/rules")
 USERS_FILE = os.environ.get("MAILHUB_USERS", "/etc/mailhub/users")
@@ -755,6 +757,8 @@ def agent_config(user):
     c.setdefault("addresses", [])
     c.setdefault("hourly_limit", 20)
     c.setdefault("model", "opus")
+    c.setdefault("approvers", [])
+    c.setdefault("timezone", "UTC")
     return c
 
 
@@ -1052,6 +1056,8 @@ def agent_result(user, res, st):
     pend = st["pending"].pop(job_id, None)
     if not pend:
         return None
+    if pend.get("approval"):
+        return approval_result(user, res, pend)
     mailbox, mode = pend["mailbox"], pend["mode"]
     uid = find_uid(user, mailbox, pend.get("message_id")) or pend.get("uid")
     try:
@@ -1137,7 +1143,7 @@ def queue_site_actions(user, msg, pend, wanted, mode, why, job_id):
             break
         n += 1
         a = allowed[key]
-        rec = {"id": f"{job_id}-a{n}", "kind": "site", "user": user, "site": pend.get("site"),
+        rec = {"id": f"{job_id}-a{n}", "job": job_id, "kind": "site", "user": user, "site": pend.get("site"),
                "action": key[0], "label": a.get("label"), "url": key[1], "text": text, "reason": why,
                "created": now_iso(), "created_t": time.time(),
                "original": {"from": msg.header("From"), "subject": msg.subject, "date": msg.header("Date")}}
@@ -1217,6 +1223,420 @@ def agent_results():
             save_agent_state(user, st)
     for n, _ in [x for u, xs in by_user.items() if u not in users() for x in xs]:
         os.unlink(os.path.join(rdir, n))
+
+
+# ---------------------------------------------------------------- approval by email
+# With approvers set for a user (admin UI: Agent, "Ask for approval by
+# email"), what the agent leaves for approval (an email reply, a comment on a
+# post, a reply in a thread: those from one message together) is also mailed
+# to them, through the desktop's Thunderbird like any reply, with a token in
+# the subject ([mailhub #...]). Their answer comes back to the user's INBOX
+# like other mail and goes to the agent before any filter: Claude reads it
+# ("yes", "no", "1 yes 2 no", "post it at midnight", "say X instead of Y",
+# "wait") and the hub does what it says: post or send at once, discard, keep
+# waiting, or hold until a time (in the time zone set with the approvers),
+# then tells the approver what was done. Only an answer from an approver that
+# carries the token (or answers one of the hub's messages about the request)
+# counts; other mail with the token goes through the filters like any mail.
+# Without an answer, the request is sent again after REMIND_AFTER (REMINDERS
+# times at most). What is approved or discarded on the Agent page is taken
+# off the request. SPOOL/approvals/TOKEN.json keeps each request.
+
+REMIND_AFTER = float(os.environ.get("MAILHUB_APPROVAL_REMIND", "86400"))
+REMINDERS = 3
+APPROVAL_REPLIES = 10              # answers to one request the agent reads, at most
+APPROVAL_KEEP = 7 * 86400          # a settled request is remembered this long
+SCHEDULE_MAX = 30 * 86400
+TOKEN_RE = re.compile(r"\[mailhub #([0-9a-f]{10})\]")
+
+
+def notice_path(token):
+    return spool("approvals", f"{token}.json")
+
+
+def load_notice(token):
+    n = read_json(notice_path(token))
+    return n if isinstance(n, dict) and n.get("token") == token else None
+
+
+def save_notice(n):
+    write_json(notice_path(n["token"]), n, 0o644)
+
+
+def all_notices():
+    try:
+        names = sorted(os.listdir(spool("approvals")))
+    except FileNotFoundError:
+        return []
+    return [n for n in (load_notice(x[:-5]) for x in names if x.endswith(".json")) if n]
+
+
+def drafts_now():
+    out = {}
+    try:
+        names = os.listdir(spool("drafts"))
+    except FileNotFoundError:
+        return out
+    for x in names:
+        if x.endswith(".json"):
+            d = read_json(spool("drafts", x))
+            if isinstance(d, dict) and d.get("id") == x[:-5]:
+                out[d["id"]] = d
+    return out
+
+
+def draft_job(d):
+    return d.get("job") or re.sub(r"-a\d+$", "", str(d.get("id", "")))
+
+
+def draft_title(d):
+    if d.get("kind") == "site":
+        return f"{d.get('site') or 'the site'}: {d.get('label') or d.get('action')}"
+    return f"email reply to {', '.join(d.get('to') or [])}"
+
+
+def local_tz(cfg):
+    try:
+        return zoneinfo.ZoneInfo(cfg.get("timezone") or "UTC")
+    except (zoneinfo.ZoneInfoNotFoundError, ValueError):
+        return datetime.timezone.utc
+
+
+def local_time(t, tz):
+    return datetime.datetime.fromtimestamp(t, tz).strftime("%a %Y-%m-%d %H:%M %Z")
+
+
+def parse_local(s, tz):
+    """A time given as YYYY-MM-DD HH:MM in the time zone tz: seconds since the epoch, or None."""
+    m = re.match(r"^\s*(\d{4})-(\d\d)-(\d\d)[T ](\d\d):(\d\d)(?::(\d\d))?\s*$", str(s or ""))
+    if not m:
+        return None
+    try:
+        return datetime.datetime(*(int(x or 0) for x in m.groups()), tzinfo=tz).timestamp()
+    except ValueError:
+        return None
+
+
+def release_draft(d, how):
+    """Send or post a draft now (as approving it on the Agent page does): the line for the log."""
+    d = {k: v for k, v in d.items() if k not in ("post_at", "post_at_local", "scheduled_by")}
+    d["approved"] = now_iso()
+    if d.get("kind") == "site":
+        d["created_t"] = time.time()
+        write_json(spool("act", "queue", f"{d['id']}.json"), d)
+        line = (f"agent: {d.get('site')} {d.get('label') or d.get('action')} on {d.get('url')}: "
+                f"approved {how} and sent to the desktop")
+    else:
+        write_json(spool("send", f"{d['id']}.json"), d)
+        line = (f"agent: draft to {', '.join(d.get('to') or [])} {d.get('subject')!r}: "
+                f"approved {how} and sent to Thunderbird")
+    os.unlink(spool("drafts", f"{d['id']}.json"))
+    return line
+
+
+def notice_body(user, n, drafts, cfg, reminder):
+    tz = local_tz(cfg)
+    out = []
+    if reminder:
+        out.append(f"A reminder: no answer has come to this request, first sent {local_time(n['created_t'], tz)}.\n")
+    out.append(f"The mail agent for {user} wants to do this, in {user}'s name, and waits for your approval:\n")
+    for i, d in enumerate(drafts, 1):
+        if d.get("kind") == "site":
+            out.append(f"{i}. {draft_title(d)}\n   {d.get('url')}")
+            text = d.get("text", "")
+        else:
+            out.append(f"{i}. {draft_title(d)}, subject: {d.get('subject')}")
+            text = d.get("body", "")
+        out.append("\n".join("   | " + line for line in str(text).splitlines()) + "\n")
+    o = drafts[0].get("original") or {}
+    out.append(f"From the message from {o.get('from')} ({o.get('date')}): {o.get('subject')}")
+    reasons = list(dict.fromkeys(str(d.get("reason") or "").strip() for d in drafts if d.get("reason")))
+    if reasons:
+        out.append("The agent's reason: " + " ".join(reasons))
+    out.append(f"""
+Answer by replying to this message, in your own words, for example:
+  yes                       do all of it as written
+  no                        discard all of it
+  1 yes, 2 no               one by one
+  post it at midnight       hold it until then (times are {tz})
+  yes, but say "..." instead of "..."
+  wait                      keep it waiting
+Without an answer this is sent again in {REMIND_AFTER / 3600:g} hours. It can also be done on the Agent
+page of the mail hub.""")
+    return "\n".join(out) + "\n"
+
+
+def notice_subject(n, drafts, reminder):
+    s = one_line("; ".join(draft_title(d) for d in drafts), 120)
+    return f"{'Reminder: ' if reminder else ''}Approval needed: {s} [mailhub #{n['token']}]"
+
+
+def queue_mail(user, n, cfg, to, subject, body, reply_to=None):
+    """A message about request n, to Thunderbird's send queue."""
+    sid = f"{user}-approval-{n['token']}-{len(n['sends']) + 1}"
+    rec = {"id": sid, "user": user, "to": to, "subject": subject, "body": body, "kind": "approval",
+           "created": now_iso()}
+    if reply_to:
+        rec["reply_to"] = reply_to
+    if cfg.get("approval_from"):
+        rec["from"] = cfg["approval_from"]
+    write_json(spool("send", f"{sid}.json"), rec)
+    n["sends"].append(sid)
+
+
+def learn_sent(n):
+    """The Message-IDs of the hub's messages about the request, once Thunderbird has sent them; True if changed."""
+    changed = False
+    for sid in n["sends"]:
+        if sid in n["checked"]:
+            continue
+        s = read_json(spool("send", "sent", f"{sid}.json"))
+        if isinstance(s, dict):
+            mid = str((s.get("sent") or {}).get("headerMessageId") or "").strip().strip("<>")
+            if mid:
+                n["message_ids"].append(f"<{mid}>")
+            n["checked"].append(sid)
+            changed = True
+            continue
+        f = read_json(spool("send", "failed", f"{sid}.json"))
+        if isinstance(f, dict):
+            write_status(n["user"], f"agent: approval request #{n['token']}: a message about it was not sent: "
+                                    f"{one_line(str(f.get('error')), 200)}")
+            n["checked"].append(sid)
+            changed = True
+    return changed
+
+
+def approvals():
+    """Drafts held until a time that has come; requests for approval to send,
+    or to send again; the Message-IDs of those sent."""
+    drafts = drafts_now()
+    t = time.time()
+    for d in list(drafts.values()):
+        if d.get("post_at") and d["post_at"] <= t and d.get("user") in users():
+            line = release_draft(d, f"for {d.get('post_at_local') or 'this time'} by {d.get('scheduled_by')}")
+            write_status(d["user"], line)
+            log(f"{d['user']}: {line}")
+            drafts.pop(d["id"])
+    covered = set()
+    for n in all_notices():
+        covered |= set(n["drafts"])
+        changed = learn_sent(n)
+        if n.get("closed"):
+            if t - n["closed"] > APPROVAL_KEEP:
+                os.unlink(notice_path(n["token"]))
+            elif changed:
+                save_notice(n)
+            continue
+        alive = [drafts[i] for i in n["drafts"] if i in drafts]
+        cfg = agent_config(n["user"])
+        if not alive or not cfg:
+            n["closed"] = t
+            save_notice(n)
+            continue
+        waiting = [d for d in alive if not d.get("post_at")]
+        if waiting and t - n["last"] > REMIND_AFTER and not n.get("gave_up"):
+            if n["reminders"] < REMINDERS:
+                n["reminders"] += 1
+                n["last"] = t
+                queue_mail(n["user"], n, cfg, n["to"], notice_subject(n, waiting, True),
+                           notice_body(n["user"], n, waiting, cfg, True))
+                write_status(n["user"], f"agent: approval request #{n['token']}: no answer; sent again to "
+                                        f"{', '.join(n['to'])} ({n['reminders']} of {REMINDERS})")
+            else:
+                n["gave_up"] = t
+                write_status(n["user"], f"agent: approval request #{n['token']}: no answer after {REMINDERS} "
+                                        f"reminders; it stays on the Agent page")
+            changed = True
+        if changed:
+            save_notice(n)
+    groups = {}
+    for d in drafts.values():
+        if d["id"] not in covered and not d.get("post_at") and d.get("user") in users():
+            groups.setdefault((d["user"], draft_job(d)), []).append(d)
+    for (user, _), ds in sorted(groups.items()):
+        cfg = agent_config(user)
+        if not cfg or not cfg.get("approvers"):
+            continue
+        ds.sort(key=lambda d: (d.get("kind") == "site", d["id"]))
+        n = {"token": secrets.token_hex(5), "user": user, "to": list(cfg["approvers"]),
+             "drafts": [d["id"] for d in ds], "created": now_iso(), "created_t": t, "last": t, "reminders": 0,
+             "sends": [], "checked": [], "message_ids": [], "replies": 0, "done": []}
+        queue_mail(user, n, cfg, n["to"], notice_subject(n, ds, False), notice_body(user, n, ds, cfg, False))
+        save_notice(n)
+        write_status(user, f"agent: approval request #{n['token']} for {'; '.join(draft_title(d) for d in ds)} "
+                           f"sent to {', '.join(n['to'])}")
+
+
+def notice_of(msg):
+    m = TOKEN_RE.search(msg.subject or "")
+    if m:
+        return load_notice(m.group(1))
+    refs = set(re.findall(r"<[^<>\s]+>", msg.header("In-Reply-To") + " " + msg.header("References")))
+    if refs:
+        return next((n for n in all_notices() if refs & set(n["message_ids"])), None)
+    return None
+
+
+def approval_reply(user, uid, msg):
+    """An approver's answer to a request for approval: queued for the agent;
+    the line for the log. None: not one (the filters take it)."""
+    n = notice_of(msg)
+    if not n or n.get("user") != user:
+        return None
+    tok = n["token"]
+    mid = msg.header("Message-ID").strip()
+    seen = ["flags", "add", "-u", user, "\\Seen", "mailbox", "INBOX", "uid", str(uid)]
+    if mid and mid in n["message_ids"]:
+        doveadm(*seen)
+        return f"uid {uid}: the hub's own message about approval request #{tok}; left alone"
+    frm = [a.lower() for _, a in msg.addresses("From") if "@" in a]
+    if len(frm) != 1 or frm[0] not in {a.lower() for a in n["to"]}:
+        return None
+    if re.search(r"\bdmarc=fail\b", msg.header("Authentication-Results"), re.I):
+        return None
+    auto = msg.header("Auto-Submitted").strip().lower()
+    if (auto and auto != "no") or msg.header("Precedence").strip().lower() in ("bulk", "list", "junk", "auto_reply") \
+            or msg.header("X-Autoreply") or msg.header("X-Autorespond"):
+        doveadm(*seen)
+        return f"uid {uid}: an automatic answer to approval request #{tok}; left alone"
+    cfg = agent_config(user)
+    if not cfg:
+        return None
+    doveadm(*seen)
+    subj = one_line(msg.subject)
+    if n["replies"] >= APPROVAL_REPLIES:
+        return f"uid {uid} {subj!r}: answer from {frm[0]} to approval request #{tok}: more than " \
+               f"{APPROVAL_REPLIES} answers; left for you"
+    n["replies"] += 1
+    n["last"] = time.time()
+    n["reminders"] = 0
+    n.pop("gave_up", None)
+    drafts = drafts_now()
+    alive = [i for i in n["drafts"] if i in drafts]
+    pend = {"approval": tok, "mailbox": "INBOX", "uid": uid, "message_id": mid, "subject": msg.subject,
+            "approver": frm[0], "drafts": alive, "mode": "approval", "when": time.time()}
+    if not alive:
+        approval_answer(user, n, cfg, pend, "Nothing from this request is waiting any more.", n["done"][-10:])
+        save_notice(n)
+        return f"uid {uid} {subj!r}: answer from {frm[0]} to approval request #{tok}: nothing waits any more; told them"
+    tz = local_tz(cfg)
+    items = []
+    for i, did in enumerate(alive, 1):
+        d = drafts[did]
+        site = d.get("kind") == "site"
+        items.append({"n": i, "what": draft_title(d), "where": d.get("url") if site else d.get("subject"),
+                      "text": d.get("text") if site else d.get("body"),
+                      "held_until": local_time(d["post_at"], tz) if d.get("post_at") else None})
+    job_id = new_job_id(user, uid)
+    job = {"id": job_id, "user": user, "kind": "approval", "model": cfg.get("model"), "created": now_iso(),
+           "approver": frm[0], "drafts": items, "now": local_time(time.time(), tz), "timezone": str(tz)}
+    os.makedirs(spool("agent", "queue"), exist_ok=True)
+    eml = spool("agent", "queue", f"{job_id}.eml")
+    with open(eml + ".tmp", "wb") as f:
+        f.write(msg.raw)
+    os.chmod(eml + ".tmp", 0o644)
+    os.replace(eml + ".tmp", eml)
+    write_json(spool("agent", "queue", f"{job_id}.json"), job)
+    st = load_agent_state(user)
+    st["pending"][job_id] = pend
+    save_agent_state(user, st)
+    save_notice(n)
+    return f"uid {uid} {subj!r}: answer from {frm[0]} to approval request #{tok}: agent: asked Claude"
+
+
+def approval_answer(user, n, cfg, pend, answer, done):
+    subject = re_subject(pend.get("subject") or "")
+    if f"[mailhub #{n['token']}]" not in subject:
+        subject += f" [mailhub #{n['token']}]"
+    body = (str(answer or "").strip() + "\n\n" if answer else "") + "What the hub did:\n" \
+        + "\n".join(f"- {x}" for x in done or ["nothing"]) + "\n"
+    drafts = drafts_now()
+    left = [drafts[i] for i in n["drafts"] if i in drafts]
+    if left:
+        tz = local_tz(cfg)
+        body += "\nStill waiting:\n" + "\n".join(
+            f"- {draft_title(d)}" + (f" (held until {d.get('post_at_local')})" if d.get("post_at") else "")
+            for d in left) + "\nReply to this message to decide (times are " + str(tz) + ").\n"
+    queue_mail(user, n, cfg, [pend["approver"]], subject, body, reply_to=pend.get("message_id") or None)
+
+
+def approval_result(user, res, pend):
+    """Carry out what Claude read in an approver's answer: the line for the log."""
+    tok, who = pend["approval"], pend["approver"]
+    n = load_notice(tok)
+    cfg = agent_config(user) or {}
+    if not n:
+        return f"agent: approval request #{tok}: forgotten meanwhile; nothing done"
+    if not res.get("ok"):
+        err = one_line(str(res.get("error")), 200)
+        approval_answer(user, n, cfg, pend, f"Your answer could not be read just now ({err}). Please answer "
+                                            "again later, or use the Agent page.", ["nothing"])
+        save_notice(n)
+        return f"agent: approval request #{tok}: Claude did not read {who}'s answer: {err}; nothing done"
+    d = res.get("decision") if isinstance(res.get("decision"), dict) else {}
+    tz = local_tz(cfg)
+    drafts = drafts_now()
+    done, decided = [], set()
+    for dec in d.get("decisions") or []:
+        if not isinstance(dec, dict):
+            continue
+        try:
+            k = int(dec.get("n"))
+        except (TypeError, ValueError):
+            continue
+        if not 1 <= k <= len(pend["drafts"]) or k in decided:
+            continue
+        decided.add(k)
+        dr = drafts.get(pend["drafts"][k - 1])
+        if not dr:
+            done.append(f"{k}: already dealt with")
+            continue
+        title = f"{k}, {draft_title(dr)}"
+        what = dec.get("do")
+        field = "text" if dr.get("kind") == "site" else "body"
+        text = str(dec.get("text") or "").strip()
+        edited = ""
+        if text and text != str(dr.get(field, "")).strip() and what in ("post", "schedule"):
+            if len(text) > (SITE_TEXT_MAX if field == "text" else 20000):
+                done.append(f"{title}: the changed text is too long; still waiting")
+                continue
+            dr[field] = text
+            edited = " (with the text changed)"
+        how = f"by email from {who}"
+        if what == "schedule":
+            at = parse_local(dec.get("at"), tz)
+            if at is None:
+                done.append(f"{title}: the time {str(dec.get('at'))[:40]!r} could not be read; still waiting")
+                continue
+            if at > time.time() + SCHEDULE_MAX:
+                done.append(f"{title}: {local_time(at, tz)} is more than {SCHEDULE_MAX // 86400} days ahead; "
+                            "still waiting")
+                continue
+            if at > time.time() + 60:
+                dr.update(post_at=at, post_at_local=local_time(at, tz), scheduled_by=who)
+                write_json(spool("drafts", f"{dr['id']}.json"), dr)
+                write_status(user, f"agent: {draft_title(dr)}: held until {dr['post_at_local']} {how}{edited}")
+                done.append(f"{title}: to be done {dr['post_at_local']}{edited}")
+                continue
+            what, how = "post", how + " (the time asked for has come)"
+        if what == "post":
+            write_status(user, release_draft(dr, how) + edited)
+            done.append(f"{title}: done now{edited}")
+        elif what == "discard":
+            os.unlink(spool("drafts", f"{dr['id']}.json"))
+            write_status(user, f"agent: {draft_title(dr)}: discarded {how}")
+            done.append(f"{title}: discarded")
+        else:
+            done.append(f"{title}: still waiting")
+    for k in range(1, len(pend["drafts"]) + 1):
+        if k not in decided and pend["drafts"][k - 1] in drafts:
+            done.append(f"{k}, {draft_title(drafts[pend['drafts'][k - 1]])}: still waiting")
+    n["done"] += [f"{now_iso()} {x}" for x in done]
+    approval_answer(user, n, cfg, pend, d.get("answer"), done)
+    save_notice(n)
+    reason = one_line(str(d.get("reason") or ""), 200)
+    return f"agent: approval request #{tok}: {who} answered: " + "; ".join(done) + (f" — {reason}" if reason else "")
 
 
 # ---------------------------------------------------------------- expanding links
@@ -1581,6 +2001,12 @@ def process_user(user, rules):
                 if is_expanded_copy(user, msg):
                     st["last"] = uid             # an expanded message put back: filtered already
                     continue
+                line = approval_reply(user, uid, msg)
+                if line:                         # an answer to a request for approval: not for the filters
+                    log(f"{user}: {line}")
+                    write_status(user, line)
+                    st["last"] = uid
+                    continue
                 key = message_key(msg, st, uid)
                 p = plan(filters, msg, st["hits"].get(key, ()))
                 if p:
@@ -1746,6 +2172,10 @@ def serve():
             agent_results()
         except Exception as e:
             log(f"agent results: {e!r}")
+        try:
+            approvals()
+        except Exception as e:
+            log(f"approvals: {e!r}")
         try:
             expand_results()
             act_results()

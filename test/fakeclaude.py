@@ -37,6 +37,28 @@ if "JavaScript page scripts" in " ".join(a):
     open(path, "w").write("".join(l + "\n" for l in lines[1:]))
     print(json.dumps({"type": "result", "is_error": False, "result": "", "structured_output": json.loads(lines[0])}))
     sys.exit(0)
+if "The approver's answer:" in prompt:
+    # an answer to a request for approval (test/run-approval.sh): by the first word of the answer's text
+    import datetime
+    import re
+    items = [int(x) for x in re.findall(r"^Item (\d+):", prompt, re.M)]
+    msg = prompt.split("<message>", 1)[1]
+    words = msg.split("\n\n", 1)[1].strip().lower()
+    now = re.search(r"The current time: \w+ (\d{4}-\d\d-\d\d) (\d\d:\d\d)", prompt)
+    midnight = (datetime.date.fromisoformat(now.group(1)) + datetime.timedelta(days=1)).isoformat() + " 00:00"
+    if words.startswith("yes"):
+        ds, ans = [{"n": i, "do": "post"} for i in items], "Doing it now."
+    elif words.startswith("post it at midnight"):
+        ds, ans = [{"n": i, "do": "schedule", "at": midnight} for i in items], "At midnight, then."
+    elif words.startswith("change"):
+        ds, ans = [{"n": items[0], "do": "post", "text": "Changed as asked. (test)"}], "Changed and done."
+    elif words.startswith("no"):
+        ds, ans = [{"n": i, "do": "discard"} for i in items], "Dropped."
+    else:
+        ds, ans = [{"n": i, "do": "wait"} for i in items], "I could not tell what you want done."
+    d = {"decisions": ds, "answer": ans, "reason": f"the approver said {words[:20]!r}"}
+    print(json.dumps({"type": "result", "is_error": False, "result": "", "structured_output": d}))
+    sys.exit(0)
 if "Site actions you may take" in prompt:
     # an expanded message with site actions offered: comment on the first post
     # listed, and try one page that was not offered (the hub must refuse it)
