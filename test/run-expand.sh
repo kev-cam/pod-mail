@@ -68,6 +68,7 @@ EOF
 cat > "$T/fake/sites/chat.json" <<'EOF'
 {"label": "Chat", "from": "@chat\\.test$", "links": "^http://127\\.0\\.0\\.1:8099/(thread|post)/",
  "follow": "^http://127\\.0\\.0\\.1:8099/post/", "signed_out": "/login", "max_links": 3, "min_text": 40,
+ "clean": [["^http://127\\.0\\.0\\.1:8099/comm/", "http://127.0.0.1:8099/"], ["[?#].*$", ""]],
  "actions": {
   "comment": {"label": "comment on the post", "url": "^http://127\\.0\\.0\\.1:8099/post/", "box": ".cbox-box",
               "submit": ".cbox-send", "max": 1250},
@@ -225,12 +226,12 @@ import smtplib
 msg = ("From: Chat <messages-noreply@chat.test>\r\nTo: sg@example.com\r\nSubject: Kim sent you a message\r\n"
        "Message-ID: <m1@chat.test>\r\nDate: Mon, 21 Dec 2026 11:00:00 +0000\r\nMIME-Version: 1.0\r\n"
        "List-Unsubscribe: <https://chat.test/unsub>\r\nContent-Type: text/html; charset=utf-8\r\n\r\n"
-       "<p>Kim sent you a message. <a href=\"http://127.0.0.1:8099/thread/1?trk=mail\">Read it</a></p>\r\n")
+       "<p>Kim sent you a message. <a href=\"http://127.0.0.1:8099/comm/thread/1?trk=mail\">Read it</a></p>\r\n")
 with smtplib.LMTP("127.0.0.1", 24) as c:
     c.sendmail("a@x.com", ["sg"], msg)'
 sitedraft() { sx sh -c 'grep -l "\"kind\": \"site\"" /var/spool/mailhub/drafts/*.json 2>/dev/null | head -1'; }
 hasdraft() { [ -n "$(sitedraft)" ]; }
-wait_for 120 hasdraft && ok "expanded, then the agent: its comment waits for approval" \
+wait_for 120 hasdraft && ok "the tracking link taken off (/comm/, the query), expanded, then the agent: its comment waits for approval" \
   || bad "no site draft: $(tail -4 "$T/hub/rules/sg.log") $(podman logs $P-desktop 2>&1 | grep -i -e expand -e agent | tail -5)"
 d=$(sx cat "$(sitedraft)")
 echo "$d" | grep -q '"url": "http://127.0.0.1:8099/post/5"' && echo "$d" | grep -q "Good point about the physics" \
@@ -261,6 +262,19 @@ echo "$r" | grep -q '"seen": true' && grep -q '"where": "thread", "text": "Done.
   && ok "a reply in the thread is posted too" || bad "reply: $r"
 r=$(podman exec -u tb $P-desktop mailhub-expand act chat comment http://127.0.0.1:8099/thread/1 "Wrong page.")
 echo "$r" | grep -q "is not a page to comment on the post on" && ok "an action on a page it is not for is refused" || bad "wrong page: $r"
+# 6: a link that ends somewhere else (the home feed) is not read: what is there is not what the mail was about
+sx python3 -c '
+import smtplib
+msg = ("From: Chat <messages-noreply@chat.test>\r\nTo: sg@example.com\r\nSubject: Lee sent you a message\r\n"
+       "Message-ID: <m2@chat.test>\r\nDate: Mon, 21 Dec 2026 11:05:00 +0000\r\nMIME-Version: 1.0\r\n"
+       "List-Unsubscribe: <https://chat.test/unsub>\r\nContent-Type: text/html; charset=utf-8\r\n\r\n"
+       "<p>Lee sent you a message. <a href=\"http://127.0.0.1:8099/thread/9\">Read it</a></p>\r\n")
+with smtplib.LMTP("127.0.0.1", 24) as c:
+    c.sendmail("a@x.com", ["sg"], msg)'
+wait_for 90 logged "not expanded: the link led to http://127.0.0.1:8099/home, not a page to read" \
+  && ok "a link that ends on another kind of page (the feed) is not read, and no script is rewritten for it" \
+  || bad "feed: $(tail -3 "$T/hub/rules/sg.log") $(podman logs $P-desktop 2>&1 | grep -i expand | tail -3)"
+! grep -q "(the feed)" "$T/fake/last-prompt" && ok "(and the agent is not shown it)" || bad "the feed reached the agent"
 ! grep -q "again: " "$T"/hub/rules/*.log && ok "the filters running again (every 3 s here) expanded nothing twice, asked the agent nothing twice" \
   || bad "again: $(grep -h 'again: ' "$T"/hub/rules/*.log | head -3)"
 

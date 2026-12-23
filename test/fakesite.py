@@ -62,6 +62,15 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.page(f'<main><article class="p5"><span class="author">Pat Poster</span><div class="p5-text">{LONG}'
                              f' (five)</div><ul class="cmts">{posted("post5")}</ul>{box("post5", "cbox")}</article></main>',
                              "Post 5 | Chat")
+        if path.startswith("/comm/") or path == "/thread/9":
+            # as LinkedIn: a notification's tracking link, or a thread gone, ends on the home feed
+            self.send_response(302)
+            self.send_header("Location", "/home")
+            self.end_headers()
+            return
+        if path == "/home":
+            return self.page(f'<main><article class="p5"><span class="author">Someone Else</span><div class="p5-text">'
+                             f'{LONG} (the feed)</div></article></main>', "Feed | Chat")
         if path == "/login":
             return self.page("<main><form><input name=u><button>Sign in</button></form></main>", "Sign in")
         n = path.rsplit("/", 1)[-1]

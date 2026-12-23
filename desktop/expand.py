@@ -59,6 +59,7 @@ MINE = os.path.join(HOME, ".mailhub-expand")
 POLL = float(os.environ.get("MAILHUB_EXPAND_POLL", "3"))
 SIGNED_OUT_RETRY = float(os.environ.get("MAILHUB_EXPAND_SIGNED_OUT_RETRY", "600"))
 GIVE_UP = 2 * 86400                    # a job waiting this long (signed out) is answered as failed
+BROWSER_RETRY = 30                     # the browser not answering (starting, restarting): try again soon
 REWRITES_PER_DAY = int(os.environ.get("MAILHUB_EXPAND_REWRITES", "6"))
 TIMEOUT = 600
 
@@ -256,11 +257,24 @@ def link_key(h):
     return (u.netloc.lower(), u.path.rstrip("/"))
 
 
+def clean_link(site, h):
+    """A link as it is opened: the site's "clean" substitutions ([pattern, replacement], in
+    order) taken first, e.g. the tracking redirect a notification wraps a page in."""
+    for pat, rep in site.get("clean") or []:
+        h = re.sub(pat, rep, h)
+    return h
+
+
+def page_kind_ok(site, url):
+    """Did opening a link end on a page of a kind the site reads (not, say, the home feed)?"""
+    return not url or bool(re.search(site["links"], clean_link(site, url)))
+
+
 def links_for(msg, site):
     """The site's links in the message, the first few, one per page (query left off when comparing)."""
     seen, out = set(), []
     for h in message_links(msg):
-        h = h.replace("&amp;", "&")
+        h = clean_link(site, h.replace("&amp;", "&"))
         if not re.search(site["links"], h):
             continue
         key = link_key(h)
@@ -568,7 +582,7 @@ class Expander:
             log(f"could not open {site['sign_in']}: {e}")
 
     def one(self, job, raw, all_sites):
-        """The result for one job, or None to try again later."""
+        """The result for one job; None to try again later (signed out), "no browser" to try again soon."""
         msg = email.message_from_bytes(raw, policy=email.policy.compat32)
         frm = email.utils.parseaddr(str(msg.get("From", "")))[1]
         name = site_for(frm, all_sites)
@@ -580,7 +594,7 @@ class Expander:
             return {"ok": False, "site": name, "error": f"no {site['label']} link in the message"}
         if not browser_up():
             self.status["browser"] = False
-            return None
+            return "no browser"
         self.status["browser"] = True
         ctx = {"subject": job.get("subject", ""), "from": frm}
         sections, errors = [], []
@@ -595,6 +609,11 @@ class Expander:
                 self.show_sign_in(name, site)
                 return None
             self.status["signed_out"].pop(name, None)
+            if not page_kind_ok(site, r.get("url")):
+                # whatever a script reads there is not what the message was about; no rewrite helps
+                errors.append(f"the link led to {r['url'][:120]}, not a page to read")
+                log(f"{job['id']}: {name}: {url[:120]} led to {r['url'][:120]}: not read")
+                continue
             if "result" in r:
                 sections.append(dict(clean_result(r["result"]), url=r["url"], actions=actions_for(site, r["url"])))
                 self.follow(site, r["result"], links, seen)
@@ -617,6 +636,8 @@ class Expander:
         if not pat or not isinstance(found, list):
             return
         for u in found:
+            if isinstance(u, str):
+                u = clean_link(site, u)
             if (isinstance(u, str) and re.search(pat, u) and link_key(u) not in seen
                     and len(links) < int(site.get("max_links", 3)) + 2):
                 seen.add(link_key(u))
@@ -725,10 +746,10 @@ class Expander:
                     log(f"{jid}: {e!r}")
                     self.waiting[jid] = time.time() + 60
                     continue
-                if res is None:
+                if res is None or res == "no browser":
                     created = job.get("created_t", time.time())
                     if time.time() - created < GIVE_UP:
-                        self.waiting[jid] = time.time() + SIGNED_OUT_RETRY
+                        self.waiting[jid] = time.time() + (BROWSER_RETRY if res else SIGNED_OUT_RETRY)
                         continue
                     res = {"ok": False, "error": "not expanded within two days (the browser is not signed in)"}
                 res.update(id=jid, user=job.get("user"), when=now_iso())
