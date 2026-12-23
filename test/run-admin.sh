@@ -217,14 +217,17 @@ acct = {"new": "1", "name": "alice-up", "host": f"{P}-upstream", "tls": "none", 
         "username": "alice", "password": "", "folders": "INBOX", "deliver": "bob", "after": "keep",
         "initial": "all", "idle": "yes", "poll_seconds": "300", "enabled": "yes", "tls_verify": "yes"}
 s, _, d = w.post("/accounts/save", dict(acct, action="test", password="not-it"))
-ok("Sign-in failed" in d, "Test sign-in reports a wrong password")
-s, _, d = w.post("/accounts/save", dict(acct, action="test", password=alice))
-m = re.search(r"Signed in\. Folders: ([^<]*)", d)
-ok(m and "INBOX" in m.group(1).split(", ") and "Not found" not in d, "Test sign-in lists the folders")
+ok("Sign-in failed" in d and "Nothing was saved" in d
+   and not os.path.exists(os.path.join(T, "hub", "accounts.d", "alice-up.toml")),
+   "Test and save reports a wrong password and saves nothing")
+s, _, d = w.post("/accounts/save", dict(acct, action="test", password=alice, folders="INBOX, Nope"))
+ok("Not found: Nope" in d and not os.path.exists(os.path.join(T, "hub", "accounts.d", "alice-up.toml")),
+   "Test and save with a missing folder saves nothing")
 s, _, d = w.post("/accounts/save", dict(acct, action="save"))
 ok("needs its password" in d, "a new account without a password is refused")
-s, _, d = w.post("/accounts/save", dict(acct, action="save", password=alice))
-ok("Saved alice-up" in d, "account saved")
+s, _, d = w.post("/accounts/save", dict(acct, action="test", password=alice))
+m = re.search(r"Signed in\. Folders: ([^<.]*)", d)
+ok(m and "INBOX" in m.group(1).split(", ") and "Saved alice-up" in d, "Test and save signs in, lists the folders and saves")
 ok(wait(lambda: count("bob") == 1, 25), "fetcher reloaded and imported the waiting mail for bob")
 st = subprocess.run(["podman", "exec", f"{P}-fetch", "stat", "-c", "%a %u", "/var/lib/mailhub/secrets/alice-up"],
                     capture_output=True, text=True).stdout.strip()
@@ -236,7 +239,7 @@ subprocess.run(f"printf 'Subject: pushed\\r\\nMessage-ID: <a2@outside.test>\\r\\
 ok(wait(lambda: count("bob") == 2, 20), "new outside mail pushed to bob")
 
 s, _, d = w.post("/accounts/save", dict(acct, new="", action="test", password=""))
-ok("Signed in." in d, "Test sign-in works with the stored password")
+ok("Signed in." in d and "Saved alice-up" in d, "Test and save works with the stored password")
 off = dict(acct, new="", action="save", password="")
 off.pop("enabled")
 s, _, d = w.post("/accounts/save", off)

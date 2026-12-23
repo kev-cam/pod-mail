@@ -2368,7 +2368,7 @@ each account is added with its own password here, which the fetcher keeps.</p>
 <input type=number name=poll_seconds min=30 value="{esc(v.get('poll_seconds', 300))}" style="width:6em"> s</label>
 <label><span>Fetching on</span>{chk('enabled')}</label>
 <button name=action value=save>Save</button>
-<button name=action value=test data-auth=password{'' if v.get('auth', 'password') == 'password' else ' hidden'}>Test sign-in</button>
+<button name=action value=test data-auth=password{'' if v.get('auth', 'password') == 'password' else ' hidden'} title="Sign in with these settings and save them only if that works">Test and save</button>
 {f'<button name=action value=test data-auth=google{"" if v.get("auth") == "google" else " hidden"}>Test sign-in</button>' if signed else ''}
 </fieldset></form>{del_form}"""
         self.page("Account", body, sess, "/accounts", msg)
@@ -2477,34 +2477,41 @@ each account is added with its own password here, which the fetcher keeps.</p>
         if editing and existing.get("auth") == "google" and not password:
             return self.account_page(sess, a["name"], values=a,
                                      msg=("err", "switching to a password: enter it"))
+        if not editing and a["name"] in [x.get("name") for x, _ in site.accounts()]:
+            return self.account_page(sess, None, values=a, msg=("err", f"{a['name']} already exists"))
+        tested = ""
         if f.get("action") == "test":
+            # Test and save: sign in with what was typed (or the stored password), and save only if
+            # it works, so a typed password is never lost to a test.
             pw = password
             if not pw and editing and os.path.exists(site.secret_path(a["name"])):
                 with open(site.secret_path(a["name"]), encoding="utf-8") as fh:
                     pw = fh.read().strip()
             if not pw:
-                msg = ("err", "enter the password to test")
-            else:
-                try:
-                    folders = imap_login(a["host"], a.get("port", 993 if a["tls"] == "ssl" else 143),
-                                         a["username"], pw, a["tls"], a.get("tls_verify", True), True)
-                    missing = [x for x in a["folders"] if x not in folders]
-                    msg = ("ok" if not missing else "err",
-                           "Signed in. Folders: " + ", ".join(folders[:40]) +
-                           (f". Not found: {', '.join(missing)}" if missing else ""))
-                except Exception as e:
-                    msg = ("err", f"Sign-in failed: {e}")
-            return self.account_page(sess, a["name"] if editing else None, values=a, msg=msg)
+                return self.account_page(sess, a["name"] if editing else None, values=a,
+                                         msg=("err", "enter the password to test"))
+            try:
+                folders = imap_login(a["host"], a.get("port", 993 if a["tls"] == "ssl" else 143),
+                                     a["username"], pw, a["tls"], a.get("tls_verify", True), True)
+            except Exception as e:
+                return self.account_page(sess, a["name"] if editing else None, values=a, msg=(
+                    "err", f"Sign-in failed: {e}. Nothing was saved"
+                    + ("; enter the password again." if password else ".")))
+            missing = [x for x in a["folders"] if x not in folders]
+            if missing:
+                return self.account_page(sess, a["name"] if editing else None, values=a, msg=(
+                    "err", "Signed in. Folders: " + ", ".join(folders[:40]) +
+                    f". Not found: {', '.join(missing)}. Nothing was saved: fix Folders, "
+                    + ("enter the password again " if password else "") + "and test again."))
+            tested = "Signed in. Folders: " + ", ".join(folders[:40]) + ". "
         if not editing and not password:
             return self.account_page(sess, None, values=a, msg=("err", "a new account needs its password"))
-        if not editing and a["name"] in [x.get("name") for x, _ in site.accounts()]:
-            return self.account_page(sess, None, values=a, msg=("err", f"{a['name']} already exists"))
         try:
             site.save_account(a, password or None)
         except OSError as e:
             return self.flash("/accounts", "err", f"cannot save: {e}")
         log.info("account %s %s", a["name"], "changed" if editing else "added")
-        self.flash("/accounts", "ok", f"Saved {a['name']}; the fetcher reloads within a few seconds.")
+        self.flash("/accounts", "ok", f"{tested}Saved {a['name']}; the fetcher reloads within a few seconds.")
 
     @staticmethod
     def _form_values(f):

@@ -297,8 +297,10 @@ directory read-write and a secrets volume that the fetcher mounts read-only.
   account still delivers to it.
 - Accounts go into `accounts.d/<name>.toml`; the password into
   `/var/lib/mailhub/secrets/<name>` (0400, owned by the fetcher), never into
-  the site directory, a page or a log. *Test sign-in* logs in to the outside
-  server and lists its folders without saving. Accounts written in
+  the site directory, a page or a log. *Test and save* logs in to the outside
+  server, lists its folders and saves the account only if that works (a
+  failed test saves nothing; *Save* saves without testing). With OAuth2,
+  *Test sign-in* tests without saving. Accounts written in
   `fetch.toml` are shown but not edited.
 - Sign-in is with a mail user's own password, checked by an IMAP login to
   the store; only the users in `admin.toml` (`admins = ["kc"]`) get in. Ten
@@ -455,7 +457,7 @@ hub are undone, and the server's files are never touched.
 A store, the admin interface and the fetcher sharing one site directory,
 and a fake outside server. Checks: sign-in (wrong password, non-admin,
 CSRF, cross-site), adding a user and its immediate IMAP login, invalid names
-and short passwords refused, password change, *Test sign-in*, adding an
+and short passwords refused, password change, *Test and save*, adding an
 account and the fetcher picking it up (waiting mail and push), the password
 file's mode and owner, switching an account off, the delete guards, deleting
 an account and a user, the command-line `passwd`, desktop keys (fingerprints
