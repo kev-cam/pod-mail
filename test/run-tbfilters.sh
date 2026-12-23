@@ -88,8 +88,10 @@ key = [k.split(".")[2] for k, v in p.items() if k.endswith(".mailhub_filters") a
 key = key[0] if key else "?"
 ok(rc == 0 and p.get(f"mail.server.{key}.type") == "none" and p.get(f"mail.server.{key}.hostname") == "hub-simguru"
    and p.get(f"mail.server.{key}.name") == "Hub filters: simguru"
-   and len(p["mail.accountmanager.accounts"].split(",")) == 4
-   and p["mail.accountmanager.accounts"].startswith("account1,account2,"), f"the accounts are added ({out.strip()})")
+   and len(p["mail.accountmanager.accounts"].split(",")) == 5      # with the welcome's "Mail hub" first
+   and p["mail.accountmanager.accounts"].split(",")[1:3] == ["account1", "account2"]
+   and p.get(f'mail.server.{p["mail.account." + p["mail.accountmanager.accounts"].split(",")[0] + ".server"]}.name') == "Mail hub",
+   f"the accounts are added ({out.strip()})")
 d = os.path.join(prof, "Mail", "hub-simguru")
 ok(all(os.path.isfile(os.path.join(d, f)) for f in ("Inbox", "Archive", "Projects", "Projects.sbd/Big Deal")),
    "its folders are made (empty)")
@@ -156,7 +158,7 @@ tbf("apply")
 p = prefs()
 ok(not any(v == "alice" for k, v in p.items() if k.endswith(".mailhub_filters"))
    and not os.path.exists(os.path.join(prof, "Mail", "hub-alice"))
-   and len(p["mail.accountmanager.accounts"].split(",")) == 3, "its account is taken away")
+   and len(p["mail.accountmanager.accounts"].split(",")) == 4, "its account is taken away")
 # the relay's profile editor leaves the accounts alone
 relay = os.path.join(T, "relay.toml"); open(relay, "w").write("# none\n")
 r = subprocess.run([sys.executable, f"{HERE}/desktop/relay-apply.py", relay, tb, os.path.join(T, "w.json")],

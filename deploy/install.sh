@@ -308,6 +308,13 @@ Volume=$N-desktop-hostkeys.volume:/etc/ssh/keys
 Volume=$N-spool.volume:/var/spool/mailhub
 ${XB:+Volume=$SITE/cdp:/run/mailhub-cdp:z}
 PublishPort=$DESKTOP:22
+# for the welcome message in Thunderbird (mailhub-tbfilters)
+Environment=MAILHUB_HELP_NAME=$N
+Environment=MAILHUB_HELP_HOST=$(hostname)
+Environment=MAILHUB_HELP_USER=$ME
+Environment=MAILHUB_HELP_ADMIN=$ADMIN
+Environment=MAILHUB_HELP_IMAP=$IMAP
+Environment=MAILHUB_HELP_DESKTOP=$DESKTOP
 
 [Service]
 Restart=always

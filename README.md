@@ -55,7 +55,15 @@ service), and a change made on the hub is brought in by stopping
 Thunderbird, which starts again by itself (`desktop/tbfilters.py`, from the
 spool's `filters/`, which the store keeps). FiltaQuilla (GPLv3) is installed
 there with the conditions and actions the hub runs turned on, and the
-agent's tags **Agent** and **Agent draft** are in the tag list. Admin UI,
+agent's tags **Agent** and **Agent draft** are in the tag list. A new
+desktop's Thunderbird also has, at the top of its folder list, a local
+account **Mail hub** whose Inbox holds a welcome message: how to open the
+admin pages (http://127.0.0.1:8080/ inside the desktop, Firefox), the first
+steps, the tags, and the hub's IMAP and desktop addresses, which
+`deploy/install.sh` passes in (`MAILHUB_HELP_*`); it is put there once
+(`WELCOME_VERSION` in `desktop/tbfilters.py`), and stays deleted if deleted.
+The desktop's Chromium opens on the admin pages, its home page (a
+recommended policy, so it can be changed). Admin UI,
 **Rules**: per user, *Follow* another account of the desktop's Thunderbird
 instead (its `msgFilterRules.dat` is copied in whenever it changes; that
 user gets no Hub filters account) or *Upload* one from any Thunderbird. The engine watches each
