@@ -103,8 +103,8 @@ EOF
 python3 - "$HERE/desktop/expand/facebook.json" "$T/fake/sites/friends.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
-d.update({"label": "Friends", "from": "^suggest@friends\\.test$", "links": "^http://127\\.0\\.0\\.1:8099/nd/",
-          "pages": "^http://127\\.0\\.0\\.1:8099/u/[A-Za-z0-9.]+$",
+d.update({"label": "Friends", "from": "^(suggest|notify)@friends\\.test$", "links": "^http://127\\.0\\.0\\.1:8099/nd/",
+          "pages": "^http://127\\.0\\.0\\.1:8099/([A-Za-z0-9.]+|[A-Za-z0-9.]+/posts/\\d+)$",
           "clean": [["^(http://127\\.0\\.0\\.1:8099/(?!nd/)[^?#]*)[?#].*$", "\\1"]]})
 json.dump(d, open(sys.argv[2], "w"))
 PY
@@ -314,9 +314,30 @@ wait_for 90 fhas "Lives in San Diego, California" \
 b=$(body_of "<f1@friends.test>")
 echo "$b" | grep -q "12 mutual friends" && echo "$b" | grep -q "Studied at Example University" \
   && ! echo "$b" | grep -q "Nothing to see here" && ok "(its intro and mutual friends, not the rest of the page)" || bad "intro: $b"
-echo "$b" | grep -q 'href="http://127.0.0.1:8099/u/huimin.z"' && ! echo "$b" | grep -q "u/huimin.z?ref" \
+echo "$b" | grep -q 'href="http://127.0.0.1:8099/huimin.z"' && ! echo "$b" | grep -q "huimin.z?ref" \
   && ok "the person's own page is linked, without the tracking" || bad "link: $b"
 echo "$b" | grep -q "== Huimin Zhang" && ok "(headed with the person's name, not the site's own heading)" || bad "name: $b"
+# 8: another notification (a comment on a post): its "See post" link is opened, never its "Confirm request"
+sx python3 -c '
+import smtplib
+nd = "http://127.0.0.1:8099/nd/?aref=18&amp;mid=y"
+msg = ("From: \"Friends\" <notify@friends.test>\r\nTo: sg@example.com\r\nSubject: Lee Friend commented on Pat Poster\x27s post\r\n"
+       "Message-ID: <f2@friends.test>\r\nDate: Mon, 21 Dec 2026 11:20:00 +0000\r\nMIME-Version: 1.0\r\n"
+       "Content-Type: text/html; charset=utf-8\r\n\r\n"
+       f"<p>Lee Friend commented on a post.</p><a href=\"{nd}&amp;t=c\">Confirm&nbsp;request</a> "
+       f"<a href=\"{nd}&amp;t=r\">Reply</a> <a href=\"{nd}&amp;t=s\">See&nbsp;post</a>\r\n")
+with smtplib.LMTP("127.0.0.1", 24) as c:
+    c.sendmail("a@x.com", ["sg"], msg)'
+f2has() { body_of "<f2@friends.test>" | grep -q -- "$1"; }
+wait_for 90 f2has "regional final" \
+  && ok "another notification is expanded from its See post link: the post is read" \
+  || bad "post: $(tail -3 "$T/hub/rules/sg.log") $(podman logs $P-desktop 2>&1 | grep -i expand | tail -3)"
+b=$(body_of "<f2@friends.test>")
+echo "$b" | grep -q "by Pat Poster" && echo "$b" | grep -q "Lee Friend: Congratulations" \
+  && ok "(with who wrote it and its comment)" || bad "post body: $b"
+echo "$b" | grep -q 'href="http://127.0.0.1:8099/pat.poster/posts/77"' && ok "(the post itself is linked, without the tracking)" \
+  || bad "post link: $b"
+[ ! -e "$T/fake/confirmed" ] && ok "a link that acts (Confirm request) is never opened" || bad "the Confirm link was opened"
 
 [ $fail = 0 ] && echo "ALL PASS" || { echo "SOME FAILED"; podman logs $P-store 2>&1 | grep -i expand | tail -10; podman logs $P-desktop 2>&1 | grep -i -e expand -e chrom | tail -15; }
 exit $fail

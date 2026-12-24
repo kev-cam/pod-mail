@@ -170,8 +170,9 @@ twice, as it only runs a new add-on from its second start.
 
 **Expanding links** (`desktop/expand.py`, `desktop/expand/`, the store's
 `mailhub-rules`). Notification mail that is little more than a link
-(LinkedIn's "X commented on your post"; Facebook's friend suggestions,
-"NAME: Suggested for you") is expanded: a filter tags it **Expand**, the store queues it in
+(LinkedIn's "X commented on your post"; Facebook's notifications: a
+friend suggestion is read from the person's profile, a comment or a tag
+from the post; never its security mail) is expanded: a filter tags it **Expand**, the store queues it in
 `/var/spool/mailhub/expand/`, and `mailhub-expand` in the desktop opens its
 links (the first few, one per page) in the desktop's browser
 (`mailhub-browser`: Chromium, a window of the Xpra session, with its own
@@ -196,7 +197,9 @@ storage, navigation or eval is refused. A page that wants a sign-in leaves
 the message waiting (the site's sign-in page is opened in the browser, and
 the Agent page says so) until the browser is signed in, for up to two days.
 A site whose links all go through one redirect address (Facebook's
-`/nd/`) names the one to open by its text (`link_text`: "View profile")
+`/nd/`) names the one to open by its text (`link_text`: "View profile",
+"See post", "View comments": only links that show something, never one that
+acts, such as "Confirm request" or "This was me")
 and the kind of page it must end on (`pages`: a profile); the expanded
 message links the page it ended on, its tracking left off, so a friend
 suggestion points at the person's own page.

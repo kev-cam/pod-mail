@@ -71,12 +71,22 @@ class H(http.server.BaseHTTPRequestHandler):
             return
         if path == "/nd/":
             # as Facebook: every link of a notification is this redirect; where it ends depends on the query
-            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("t", [""])[0]
+            if q == "c":           # a link that acts ("Confirm request"): it must never be opened
+                open(os.path.join(FAKE, "confirmed"), "w").close()
             self.send_response(302)
-            self.send_header("Location", "/u/huimin.z?ref=notif&trk=1" if q.get("t") == ["p"] else "/home")
+            self.send_header("Location", {"p": "/huimin.z?ref=notif&trk=1", "s": "/pat.poster/posts/77?comment_id=9&notif_t=x"}
+                             .get(q, "/home"))
             self.end_headers()
             return
-        if path == "/u/huimin.z":
+        if path == "/pat.poster/posts/77":
+            return self.page('<div role="main"><div role="article" aria-label="Post"><h3><a href="/pat.poster">Pat Poster</a>'
+                             '</h3><div data-ad-preview="message">Our team won the regional final, thanks to everyone'
+                             ' who came out to cheer on a cold night.</div><span>Like</span><span>Comment</span>'
+                             '<div role="article" aria-label="Comment by Lee Friend 2 hours ago"><span>Lee Friend</span>'
+                             '<div dir="auto">Congratulations, well deserved!</div></div></div></div>',
+                             "Pat Poster - Our team won | Friends")
+        if path == "/huimin.z":
             return self.page('<div role="banner">Friends</div><div role="main"><h1>(20+) Friends</h1><h1>Huimin Zhang</h1>'
                              '<div><span>Intro</span><ul><li>Lives in San Diego, California</li>'
                              '<li>Studied at Example University</li><li>12 mutual friends</li></ul></div>'
