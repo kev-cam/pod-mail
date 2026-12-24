@@ -63,7 +63,25 @@ SPOOL = os.environ.get("MAILHUB_SPOOL", "/var/spool/mailhub")
 AGENT_DIR = os.environ.get("MAILHUB_AGENT_DIR", "/etc/mailhub/agent")
 # A filter that adds the tag Agent hands the message to the agent, which may
 # send its reply; Agent-draft keeps the reply for approval (admin UI: Agent).
-AGENT_TAGS = {"agent": "send", "agent-draft": "draft"}
+AGENT_TAGS = {"agent": "send", "agent-draft": "draft", "agent-sort": "sort"}
+# Agent-sort: Claude files, tags and (with job tracking) records the message, and
+# never replies; it also takes the mail Agent / Agent-draft may not answer
+# (bulk mail, job alerts, no-reply senders) when a filter adds both.
+AGENT_RANK = {"sort": 0, "send": 1, "draft": 2}
+
+
+def agent_mode_with(cur, new):
+    """The agent mode once a filter adds the tag for mode new: "send", "draft",
+    "sort", or "send+sort" / "draft+sort" (answer when possible, else sort)."""
+    base, _, srt = (cur or "").partition("+")
+    sort = srt == "sort" or base == "sort" or new == "sort"
+    if new != "sort":
+        base = new if base in ("", "sort") or AGENT_RANK[new] > AGENT_RANK[base] else base
+    elif base in ("", "sort"):
+        base = ""
+    if not base:
+        return "sort"
+    return base + ("+sort" if sort else "")
 # A filter that adds the tag Expand has the desktop open the message's link
 # (LinkedIn) and put what the page shows at the top of the message.
 EXPAND_TAG = "expand"
@@ -538,7 +556,7 @@ class Plan:
         self.copies = []           # (folder, extra flags)
         self.move = None
         self.skipped = []          # actions that do not run here
-        self.agent = None          # "send" or "draft": the Agent / Agent-draft tag was added
+        self.agent = None          # "send", "draft", "sort" or "send+sort"/"draft+sort" (agent_mode_with)
         self.expand = False        # the Expand tag was added
 
     def __bool__(self):
@@ -603,8 +621,8 @@ def plan(filters, msg, done=()):
             elif kind == "tag" and value:
                 p.add.add(value)
                 mode = AGENT_TAGS.get(value.lower())
-                if mode and p.agent != "draft":
-                    p.agent = mode
+                if mode:
+                    p.agent = agent_mode_with(p.agent, mode)
                 if value.lower() == EXPAND_TAG:
                     p.expand = True
             elif kind == "untag" and value:
@@ -903,9 +921,13 @@ def re_subject(subject):
 def queue_reply(user, msg, body, mode, why, job_id, st):
     """Put a reply in the send queue (mode send) or with the drafts."""
     to = reply_address(msg)
+    own = {a.lower() for a in (agent_config(user) or {}).get("addresses", [])}
+    sent_to = next((a for _, a in msg.addresses("To", "Cc") if a.lower() in own), None)
     rec = {"id": job_id, "user": user, "to": [to], "subject": re_subject(msg.subject), "body": body,
            "reply_to": msg.header("Message-ID").strip() or None, "created": now_iso(), "reason": why,
            "original": {"from": msg.header("From"), "subject": msg.subject, "date": msg.header("Date")}}
+    if sent_to:
+        rec["from"] = sent_to              # the address the sender wrote to (one of the user's own)
     st["replied"][to.lower()] = time.time()
     st["recent"].append(time.time())
     if mode == "send":
@@ -950,6 +972,95 @@ def new_job_id(user, uid):
     return f"{user}-{uid or 'x'}-{time.time_ns() // 1000}"
 
 
+SORT_ONLY = "sorting only (Agent-sort)"
+SORT_HOURLY = 60
+
+# ---------------------------------------------------------------- job offers
+#
+# With "Track job offers" (the user's agent settings: jobs), Claude is shown the
+# jobs offered so far and says, for a message about one job, what it is (title,
+# end client, location, rate, the client's job id...) and whether it is one
+# already known (same_as): the same job often comes from several agencies with
+# no rate and no job id. The register is AGENT_DIR/USER.jobs.json; the admin UI
+# (Agent, Jobs) lists it.
+
+JOB_FIELDS = ("title", "client", "location", "work_mode", "duration", "kind", "rate", "job_id")
+JOBS_SHOWN = 150
+JOBS_KEPT = 3000
+
+
+def jobs_path(user):
+    return os.path.join(AGENT_DIR, f"{user}.jobs.json")
+
+
+def load_jobs(user):
+    reg = read_json(jobs_path(user), {}) or {}
+    reg.setdefault("jobs", [])
+    reg.setdefault("next", len(reg["jobs"]) + 1)
+    return reg
+
+
+def jobs_summary(user):
+    """The jobs known, most recent first, for Claude to tell a job it has seen."""
+    out = []
+    for j in sorted(load_jobs(user)["jobs"], key=lambda x: x.get("last", ""), reverse=True)[:JOBS_SHOWN]:
+        e = {k: j[k] for k in JOB_FIELDS if j.get(k)}
+        e["id"] = j["id"]
+        e["agencies"] = sorted({s.get("agency") or s.get("from", "") for s in j.get("sources", [])})[:8]
+        e["first_seen"] = j.get("first", "")[:10]
+        out.append(e)
+    return out
+
+
+def job_missing(j):
+    return [label for k, label in (("rate", "rate"), ("job_id", "job id"), ("client", "end client")) if not j.get(k)]
+
+
+def record_job(user, msg, j):
+    """Put the job a message is about in the register: a line for the log, or None."""
+    if not isinstance(j, dict):
+        return None
+    def s(k, n=200):
+        v = j.get(k)
+        return one_line(str(v), n) if isinstance(v, (str, int, float)) and str(v).strip() else ""
+    fields = {k: s(k) for k in JOB_FIELDS}
+    if not fields["title"]:
+        return None
+    src = {"when": now_iso(), "date": msg.header("Date"), "from": one_line(msg.header("From"), 200),
+           "subject": one_line(msg.subject, 200), "message_id": msg.header("Message-ID").strip(),
+           "agency": s("agency"), "recruiter": s("recruiter"), "rate": fields["rate"], "job_id": fields["job_id"]}
+    reg = load_jobs(user)
+    jobs = reg["jobs"]
+    same = s("same_as", 40)
+    hit = next((x for x in jobs if x.get("id") == same), None) if same else None
+    if hit:
+        if src["message_id"] and any(x.get("message_id") == src["message_id"] for x in hit.get("sources", [])):
+            return f"job {hit['id']}: already recorded from this message"
+        hit.setdefault("sources", []).append(src)
+        for k, v in fields.items():
+            if v and not hit.get(k):
+                hit[k] = v
+        hit["last"] = now_iso()
+        j2 = hit
+        line = f"job {hit['id']} again ({len(hit['sources'])} offers of it)"
+    else:
+        j2 = dict({k: v for k, v in fields.items() if v}, id=f"J{reg['next']}", first=now_iso(), last=now_iso(),
+                  sources=[src])
+        if isinstance(j.get("relocation"), bool):
+            j2["relocation"] = j["relocation"]
+        reg["next"] += 1
+        jobs.append(j2)
+        line = f"job {j2['id']}: new"
+    if isinstance(j.get("relocation"), bool):
+        j2["relocation"] = j["relocation"]
+    if len(jobs) > JOBS_KEPT:
+        jobs.sort(key=lambda x: x.get("last", ""))
+        del jobs[:len(jobs) - JOBS_KEPT]
+    write_json(jobs_path(user), reg, 0o644)
+    miss = job_missing(j2)
+    return line + (f"; missing: {', '.join(miss)}" if miss else "; rate, job id and end client given")
+
+
 def agent_after_expanding(user, pend, res, mailbox, uid):
     """Ask the agent about a message once it is expanded (res: what was found), or
     about the message as it came when it could not be."""
@@ -987,7 +1098,25 @@ def agent_step(user, mailbox, uid, msg, mode, site=None):
     cfg = agent_config(user)
     if not cfg:
         return "agent: not set up for this user (admin UI: Agent)"
+    base, _, srt = (mode or "").partition("+")
+    sortable = srt == "sort" or base == "sort"
     st = load_agent_state(user)
+    t = time.time()
+    st["sorted"] = [w for w in st.get("sorted", []) if t - w < 3600]
+    if base == "sort":
+        why_sort = SORT_ONLY
+    else:
+        why_sort = None
+        early = why_not_answer(msg, cfg, st)
+        if early and sortable and not early.startswith(("sent by the agent itself",)):
+            # mail the agent may not answer, sorted instead
+            base, why_sort = "sort", f"{SORT_ONLY}: {early}"
+    mode = base
+    if mode == "sort":
+        if msg.header("X-Mailhub-Agent"):
+            return "agent: not sorted (sent by the agent itself)"
+        if len(st["sorted"]) >= int(cfg.get("sort_hourly_limit") or SORT_HOURLY):
+            return f"agent: not sorted (the sorting limit, {cfg.get('sort_hourly_limit') or SORT_HOURLY} an hour, is reached)"
     message_id = msg.header("Message-ID").strip()
     if uid is None:
         uid = find_uid(user, mailbox, message_id)
@@ -1008,16 +1137,16 @@ def agent_step(user, mailbox, uid, msg, mode, site=None):
         if r.get("action") == "file":
             where = file_message(user, mailbox, uid, r.get("folder"))
             return f"agent rule {name!r}: filed in {where}"
-        why = why_not_answer(msg, cfg, st)
+        why = why_sort or why_not_answer(msg, cfg, st)
         if why:
             return f"agent rule {name!r}: not answered ({why})"
         what = queue_reply(user, msg, r.get("reply_text", ""), mode, f"agent rule {name!r}",
                            new_job_id(user, uid), st)
         save_agent_state(user, st)
         return f"agent rule {name!r}: {what}"
-    why = why_not_answer(msg, cfg, st)
-    acts = site_actions_of(site)
-    if why and (not acts or why.startswith(HARD_NO)):
+    why = why_sort or why_not_answer(msg, cfg, st)
+    acts = site_actions_of(site) if mode != "sort" else []
+    if why and not why_sort and (not acts or why.startswith(HARD_NO)):
         return f"agent: not answered ({why})"
     job_id = new_job_id(user, uid)
     job = {"id": job_id, "user": user, "mode": mode, "model": cfg.get("model"),
@@ -1028,6 +1157,8 @@ def agent_step(user, mailbox, uid, msg, mode, site=None):
         job["site"] = {"name": site.get("site"), "label": site.get("label") or site.get("site"), "actions": acts}
     if why:
         job["no_email_reply"] = why
+    if cfg.get("jobs"):
+        job["jobs"] = jobs_summary(user)
     os.makedirs(spool("agent", "queue"), exist_ok=True)
     eml = spool("agent", "queue", f"{job_id}.eml")
     with open(eml + ".tmp", "wb") as f:
@@ -1042,10 +1173,15 @@ def agent_step(user, mailbox, uid, msg, mode, site=None):
     if why:
         st["pending"][job_id]["no_email_reply"] = why
     # counted now, so a burst of mail cannot queue past the limits
-    if not why:
-        st["replied"][reply_address(msg).lower()] = time.time()
-    st["recent"].append(time.time())
+    if why_sort:
+        st["sorted"].append(time.time())
+    else:
+        if not why:
+            st["replied"][reply_address(msg).lower()] = time.time()
+        st["recent"].append(time.time())
     save_agent_state(user, st)
+    if why_sort:
+        return "agent: asked Claude to sort it (no reply)"
     return ("agent: asked Claude" + (f" (may act on {site.get('site')})" if acts else "")
             + (" (it waits for approval)" if mode == "draft" else ""))
 
@@ -1101,6 +1237,10 @@ def agent_result(user, res, st):
     if tags:
         doveadm("flags", "add", "-u", user, " ".join(tags), "mailbox", mailbox, "uid", str(uid))
         out.append("tagged " + ", ".join(tags))
+    if d.get("job") and (agent_config(user) or {}).get("jobs"):
+        line = record_job(user, msg, d["job"])
+        if line:
+            out.append(line)
     folder = valid_folder(d.get("file_to")) if d.get("file_to") else None
     if folder and folder != mailbox:
         file_message(user, mailbox, uid, folder)

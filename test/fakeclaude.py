@@ -8,6 +8,7 @@
 #   Bad rule ...  a reply, and a rule the hub must refuse (a 1-character value)
 #   Fail ...      an error, every time
 #   anything else a reply, tagged answered
+# With a job register in the prompt (test/run-jobs.sh): see there.
 import json
 import os
 import sys
@@ -71,6 +72,35 @@ if "Site actions you may take" in prompt:
     print(json.dumps({"type": "result", "is_error": False, "result": "", "structured_output": d}))
     sys.exit(0)
 subject = next((l[9:] for l in prompt.splitlines() if l.startswith("Subject: ")), "")
+if "The job register" in prompt:
+    # test/run-jobs.sh: a job offer ("Job: TITLE at PLACE"), a relocation ("Relocate: ..."), or an alert
+    import re
+    reg = [json.loads(l) for l in prompt.split("The job register", 1)[1].split("\n\n", 1)[0].splitlines()[1:]
+           if l.startswith("{")]
+    body = prompt.split("<message>", 1)[1]
+    if subject.startswith("Relocate:"):
+        d = {"action": "none", "reason": "needs relocating, no consultancy angle", "file_to": "Trash",
+             "job": {"same_as": "", "title": subject[9:].strip(), "relocation": True}}
+    elif subject.startswith("Job:"):
+        title = subject[4:].split(" at ")[0].strip()
+        same = next((j["id"] for j in reg if j.get("title") == title), "")
+        rate = (re.search(r"Rate: (.+)", body) or [None, ""])[1].strip()
+        jid = (re.search(r"Job ID: (\S+)", body) or [None, ""])[1].strip()
+        job = {"same_as": same, "title": title, "client": "Example Chips" if jid else "",
+               "location": "Santa Clara, CA", "rate": rate, "job_id": jid,
+               "agency": re.search(r"^From: .*@([^>]+)>", prompt, re.M).group(1)}
+        if rate and jid:
+            d = {"action": "none", "reason": "rate, id and client given: for the owner", "tags": ["job-serious"],
+                 "job": job}
+        else:
+            d = {"action": "reply", "reason": "no rate or job id",
+                 "reply": "Thanks. Before anything else: the rate, the end client and the client's job id, please."
+                          + (" Another agency sent this job already." if same else "") + "\n\nKevin",
+                 "job": job}
+    else:
+        d = {"action": "none", "reason": "a job alert", "file_to": "Jobs/Alerts", "tags": ["job-alert"]}
+    print(json.dumps({"type": "result", "is_error": False, "result": "", "structured_output": d}))
+    sys.exit(0)
 if subject.startswith("Fail"):
     print(json.dumps({"type": "result", "is_error": True, "result": "Rate limited (test)"}))
     sys.exit(1)

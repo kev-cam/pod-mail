@@ -59,7 +59,7 @@ service), and a change made on the hub is brought in by stopping
 Thunderbird, which starts again by itself (`desktop/tbfilters.py`, from the
 spool's `filters/`, which the store keeps). FiltaQuilla (GPLv3) is installed
 there with the conditions and actions the hub runs turned on, and the
-agent's tags **Agent** and **Agent draft** are in the tag list. A new
+agent's tags **Agent**, **Agent draft** and **Agent sort** are in the tag list. A new
 desktop's Thunderbird also has, at the top of its folder list, a local
 account **Mail hub** whose Inbox holds a welcome message: how to open the
 admin pages (http://127.0.0.1:8080/ inside the desktop, Firefox), the first
@@ -132,6 +132,22 @@ addresses, the user's own addresses, a sender answered in the last day,
 and anything past the user's hourly limit. Each step is in
 `rules/<user>.log`, shown on the Agent page with Claude's sign-in and the
 sending status. The model (opus by default) is set per user.
+
+**Sorting, and job offers.** A filter that tags a message **Agent-sort**
+has Claude only file it, tag it, and (below) record the job it offers: it is
+never answered. With both Agent (or Agent-draft) and Agent-sort, the agent
+answers what it may and sorts the rest (bulk mail, job alerts, no-reply
+senders), up to its own hourly limit (60 by default). A reply goes out from
+the user's address the message was sent to (one of the addresses on the Agent
+page), as with a catch-all's per-site addresses. With *Track job offers* on
+the Agent page, the agent keeps a register of the jobs offered
+(`agent/<user>.jobs.json`): Claude is shown the jobs known so far and says,
+for a message about one job, its title, end client, place, rate, kind,
+duration and the client's job id, and whether it is a job already known
+(the same role from another agency); the owner's instructions say what to
+ask recruiters (the rate, the end client, the job id) and what to discard.
+The Agent page links the register (**Jobs**): one row a job, with every
+agency that offered it, and whether its rate, job id and client are known.
 
 **Approval by email** (the store's `mailhub-rules`). With approvers set for
 a user (Agent page: "Ask for approval by email", with the time zone their

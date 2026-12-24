@@ -66,6 +66,28 @@ SCHEMA = {
                                      "text": {"type": "string", "description": "what to post (plain text)"}},
                       "required": ["action", "url", "text"]}},
         "file_to": {"type": "string", "description": "optional: a folder to move the message to"},
+        "job": {
+            "type": "object",
+            "description": "only when the prompt has a job register and the message offers one particular job: "
+                           "what the job is, as the message says (\"\" for what it does not say; never guess)",
+            "properties": {
+                "same_as": {"type": "string", "description": "the register's id (J12) when it is a job already "
+                                                             "there: the same role for the same end client, "
+                                                             "whoever sends it; else \"\""},
+                "title": {"type": "string"},
+                "client": {"type": "string", "description": "the end client (the company the work is for), "
+                                                            "not the agency"},
+                "location": {"type": "string"},
+                "work_mode": {"type": "string", "description": "remote, hybrid, on-site, or \"\""},
+                "relocation": {"type": "boolean", "description": "true when the job needs the owner to move"},
+                "duration": {"type": "string"},
+                "kind": {"type": "string", "description": "contract (W2, 1099, C2C), permanent, consulting..."},
+                "rate": {"type": "string", "description": "the rate or salary as given, with its unit"},
+                "job_id": {"type": "string", "description": "the client's own job or requisition number, if given"},
+                "agency": {"type": "string", "description": "the recruiting agency sending it"},
+                "recruiter": {"type": "string", "description": "the recruiter's name"},
+            },
+            "required": ["same_as", "title"]},
         "tags": {"type": "array", "items": {"type": "string"}, "description": "optional tags (keywords) to add"},
         "new_rule": {
             "type": "object",
@@ -115,6 +137,14 @@ post. The listed page is the only place each may go. These are public, or go to 
   promises for the owner, nothing that could embarrass them. Do not post the same thing twice.
 - When the message cannot be answered by email (the prompt says so), choose action "none"; the site actions
   still go ahead. Choose "draft" instead of "reply" to have the site actions held for approval too.
+
+Sorting. "Agent-sort" mail is never answered (the prompt says it cannot be): you only file it, tag it, and
+record the job it offers. A message's folder must be one of those listed, or a new one under them.
+
+Job offers. When the prompt has a job register, the mailbox gets job offers. For a message about one particular
+job, fill in job with what the message says, and give same_as when the register has it already: the same role for
+the same end client (agencies often hide the client; then the same title, place and details), whoever sends it.
+A message listing many jobs (a job alert, a newsletter) is not one job: leave job out.
 
 Rules. Add new_rule only when this kind of message will clearly come again and is recognised reliably by
 simple conditions (a sender address or domain, words in the subject, a List-Id). The rule then applies before
@@ -273,6 +303,10 @@ def prompt_for(job, raw):
         parts.append(f"Site actions you may take on {site.get('label') or site.get('name')}, in the owner's name "
                      f"({held}):\n" + "\n".join(f"- action {a['action']!r} ({a.get('label', '')}), url {a['url']}"
                                                 for a in site["actions"]))
+    if "jobs" in job:
+        reg = job.get("jobs") or []
+        parts.append("The job register (jobs offered so far, most recent first; agencies: who sent each):\n"
+                     + ("\n".join(json.dumps(j, ensure_ascii=False) for j in reg) if reg else "(empty)"))
     if job.get("no_email_reply"):
         parts.append(f"This message cannot be answered by email ({job['no_email_reply']}): choose action \"none\" "
                      "or \"draft\" (to hold the site actions for approval).")

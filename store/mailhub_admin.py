@@ -316,6 +316,15 @@ class Site:
             self.write_atomic(os.path.join(self.agent_dir(), f"{user}.json"),
                               json.dumps(cfg, indent=1, ensure_ascii=False) + "\n")
 
+    def agent_jobs(self, user):
+        """The user's job register (the agent's, with Track job offers): a list of jobs."""
+        try:
+            with open(os.path.join(self.agent_dir(), f"{user}.jobs.json"), encoding="utf-8") as f:
+                j = json.load(f).get("jobs", [])
+            return j if isinstance(j, list) else []
+        except (OSError, ValueError, AttributeError):
+            return []
+
     def agent_rules(self, user):
         try:
             with open(os.path.join(self.rules_dir(), f"{user}.agent.json"), encoding="utf-8") as f:
@@ -1460,6 +1469,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.rules_page(sess, self.msg_from_query())
         if path == "/agent":
             return self.agent_page(sess, self.msg_from_query())
+        if path == "/agent/jobs":
+            return self.jobs_page(sess)
         self.send(404, "not found", "text/plain")
 
     def do_POST(self):
@@ -2313,8 +2324,12 @@ mail tagged Agent</label></p>
 <p>What the agent should know and do (who it answers for, what it may say, how to sign):<br>
 <textarea name=instructions rows=10 cols=90>{esc(cfg.get('instructions', ''))}</textarea></p>
 <p>The user's own addresses (never answered): <input name=addresses size=60 value="{esc(', '.join(addrs))}"></p>
-<p>At most <input name=hourly_limit size=3 value="{esc(cfg.get('hourly_limit', 20))}"> messages an hour to the agent.
+<p>At most <input name=hourly_limit size=3 value="{esc(cfg.get('hourly_limit', 20))}"> messages an hour to the agent,
+and <input name=sort_hourly_limit size=3 value="{esc(cfg.get('sort_hourly_limit', 60))}"> to sort (Agent-sort).
 Model: <select name=model>{mopts}</select></p>
+<p><label><input type=checkbox name=jobs value=yes{' checked' if cfg.get('jobs') else ''}> Track job offers</label>:
+the agent keeps a register of the jobs offered and tells the same job from several agencies
+(<a href="/agent/jobs?user={esc(user)}">Jobs</a>, {len(site.agent_jobs(user))} so far).</p>
 <p>Ask for approval by email: <input name=approvers size=60 value="{esc(', '.join(cfg.get('approvers') or []))}">
 <span class=muted>(addresses; empty: only on this page)</span><br>
 Sent from <input name=approval_from size=40 value="{esc(cfg.get('approval_from', ''))}"> <span class=muted>(an
@@ -2346,6 +2361,41 @@ desktop's Thunderbird, from the account the message came in on, and are filed in
 <h2>Waiting for approval</h2>{dhtml or '<p class=muted>Nothing waiting.</p>'}
 {sections or '<p class=muted>No users yet.</p>'}"""
         self.page("Agent", body, sess, "/agent", msg)
+
+    def jobs_page(self, sess):
+        """The jobs the agent has seen offered (Track job offers), with who offered each."""
+        user = self.query().get("user", "")
+        if user not in self.app.site.users():
+            return self.flash("/agent", "err", "no such user")
+        jobs = sorted(self.app.site.agent_jobs(user), key=lambda j: j.get("last", ""), reverse=True)
+        rows = ""
+        for j in jobs:
+            srcs = [x for x in j.get("sources", []) if isinstance(x, dict)]
+            miss = [k for k, n in (("rate", "rate"), ("job_id", "job id"), ("client", "end client")) if not j.get(k)]
+            where = " · ".join(x for x in (j.get("location"), j.get("work_mode"),
+                                           "needs relocating" if j.get("relocation") else "") if x)
+            offers = "".join(
+                f"<li>{esc((x.get('when') or '')[:10])} {esc(x.get('agency') or x.get('from'))}"
+                f"{(' (' + esc(x.get('recruiter')) + ')') if x.get('recruiter') else ''}: {esc(x.get('subject'))}"
+                f"{(' — rate ' + esc(x.get('rate'))) if x.get('rate') else ''}"
+                f"{(' — id ' + esc(x.get('job_id'))) if x.get('job_id') else ''}</li>" for x in srcs)
+            state = ("<span class=ok>rate, id and client given</span>" if not miss
+                     else "<span class=muted>missing " + esc(", ".join(miss)) + "</span>")
+            rows += (f"<tr><td>{esc(j.get('id'))}</td><td><b>{esc(j.get('title'))}</b><br>{esc(j.get('client') or '')}</td>"
+                     f"<td>{esc(where)}</td><td>{esc(j.get('rate') or '')}<br>{esc(j.get('kind') or '')}"
+                     f" {esc(j.get('duration') or '')}</td><td>{esc(j.get('job_id') or '')}</td>"
+                     f"<td>{len(srcs)}<details><summary>who</summary><ul>{offers}</ul></details></td>"
+                     f"<td>{state}</td></tr>")
+        table = ("<table><tr><th>Job</th><th>Title, client</th><th>Where</th><th>Rate, kind</th><th>Client's id</th>"
+                 "<th>Offers</th><th></th></tr>" + rows + "</table>") if rows else \
+            "<p class=muted>No jobs recorded yet.</p>"
+        cfg = self.app.site.agent_cfg(user) or {}
+        note = "" if cfg.get("jobs") else ("<p class=err>Track job offers is off for this user "
+                                           "(<a href=\"/agent\">Agent</a>): nothing new is recorded.</p>")
+        body = (f"<h1>Jobs: {esc(user)}</h1><p>The jobs the agent has seen offered, newest first. One job offered by "
+                f"several agencies is one row, with each offer under <i>who</i>.</p>{note}{table}"
+                f"<p><a href=\"/agent\">Back to Agent</a></p>")
+        self.page(f"Jobs: {user}", body, sess, "/agent")
 
     def agent_save(self, f):
         try:
@@ -2379,8 +2429,15 @@ desktop's Thunderbird, from the account the message came in on, and are filed in
                 zoneinfo.ZoneInfo(tz)
             except (zoneinfo.ZoneInfoNotFoundError, ValueError):
                 raise ValueError(f"not a time zone: {tz} (as America/Los_Angeles, Europe/London, UTC)")
+            try:
+                sort_limit = int(f.get("sort_hourly_limit", "60") or "60")
+            except ValueError:
+                raise ValueError("the sorting limit is a number")
+            if not 1 <= sort_limit <= 500:
+                raise ValueError("the sorting limit is 1 to 500")
             cfg = {"enabled": on, "instructions": instr, "addresses": addrs, "hourly_limit": limit, "model": model,
-                   "approvers": approvers, "timezone": tz}
+                   "approvers": approvers, "timezone": tz, "sort_hourly_limit": sort_limit,
+                   "jobs": f.get("jobs") == "yes"}
             if sender:
                 cfg["approval_from"] = sender
             self.app.site.save_agent_cfg(user, cfg)

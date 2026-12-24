@@ -438,7 +438,7 @@ s, _, d = w.post("/agent/save", {"user": "sim", "enabled": "yes", "instructions"
 cfg = json.load(open(os.path.join(T, "hub", "agent", "sim.json")))
 ok("The agent answers sim" in d and cfg == {"enabled": True, "instructions": "Answer for Sim.\nSign as Sim.",
    "addresses": ["me.test@gmail.com", "other@x.org"], "hourly_limit": 5, "model": "sonnet", "approvers": [],
-   "timezone": "UTC"}, "the agent's settings are saved")
+   "timezone": "UTC", "sort_hourly_limit": 60, "jobs": False}, "the agent's settings are saved")
 s, _, d = w.post("/agent/save", {"user": "sim", "enabled": "yes", "instructions": "x", "addresses": "", "hourly_limit": "5",
                                  "model": "sonnet", "approvers": "Boss@Example.com", "timezone": "America/Los_Angeles"})
 cfg = json.load(open(os.path.join(T, "hub", "agent", "sim.json")))

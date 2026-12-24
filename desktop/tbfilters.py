@@ -362,6 +362,8 @@ TAGS THE HUB ACTS ON (set by filters, or by hand)
 
 Agent         the agent may answer the message.
 Agent draft   the agent drafts an answer that waits for approval.
+Agent sort    the agent only files and tags the message (and records the job it
+              offers, with Track job offers): it never answers it.
 Expand        the hub opens the message's links in Chromium and puts what it
               finds into the message. Sign in to the site in Chromium first.
 
