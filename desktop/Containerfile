@@ -48,7 +48,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/* \
  && useradd -u 1000 -m -d /home/tb -s /bin/bash tb \
  && usermod -p '*' tb \
- && useradd -u 1001 -M -d /nonexistent -s /bin/sh signin \
+ && useradd -u 1001 -M -d /run/mailhub-signin -s /bin/sh signin \
  && usermod -p '*' signin \
  && rm -f /etc/ssh/ssh_host_*
 COPY sshd_config /etc/ssh/sshd_config
