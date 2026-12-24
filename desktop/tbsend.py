@@ -15,14 +15,23 @@
 # first identity of that account, or the identity whose address is "from"),
 # and reports back at /done. The job file then moves to send/sent/ or
 # send/failed/ with the outcome. Thunderbird files its copy in the account's
-# Sent folder, which the relay delivers to the hub like any other message.
-# SPOOL/status/tbsend.json says when the add-on last asked and what was
-# sent or failed last; the admin UI shows it.
+# Sent folder, which the relay delivers to the hub like any other message;
+# and a copy of each message sent is put in the hub user's own Sent folder
+# here (by LMTP, as the relay delivers), unless the relay has brought it
+# already: both go by the relay's record of what it delivered
+# (~/.mailhub-tbwatch.db), so it is there once, whether or not the account's
+# Sent folder is relayed. SPOOL/status/tbsend.json says when the add-on last
+# asked and what was sent or failed last; the admin UI shows it.
+import email.message
+import email.policy
+import email.utils
 import glob
 import http.server
 import json
 import os
 import re
+import smtplib
+import sqlite3
 import sys
 import time
 
@@ -31,6 +40,10 @@ SPOOL = os.environ.get("MAILHUB_SPOOL", "/var/spool/mailhub")
 WATCH = os.environ.get("MAILHUB_WATCH", os.path.join(HOME, ".mailhub-watch.json"))
 TBDIR = os.environ.get("THUNDERBIRD_DIR", os.path.join(HOME, ".thunderbird"))
 PORT = int(os.environ.get("MAILHUB_TBSEND_PORT", "8095"))
+DB = os.environ.get("MAILHUB_TBWATCH_DB", os.path.join(HOME, ".mailhub-tbwatch.db"))
+LMTP_HOST = os.environ.get("MAILHUB_STORE_HOST", "store")
+LMTP_PORT = int(os.environ.get("MAILHUB_LMTP_PORT", "24"))
+SENT = "Sent"
 ACTIVE_TIMEOUT = 300
 KEEP = 200
 PREF = re.compile(r'^user_pref\("([^"]+)",\s*(.*)\);\s*$')
@@ -59,6 +72,80 @@ def prefs_of(profile_dir):
             except ValueError:
                 out[m.group(1)] = v
     return out
+
+
+def identity_from(job, ident):
+    """The From of the identity a job is sent from: "Name <address>" (or the address)."""
+    try:
+        watch = json.load(open(WATCH)).get("watch", [])
+    except (OSError, ValueError):
+        watch = []
+    for w in watch:
+        if w.get("deliver") != job.get("user"):
+            continue
+        p = prefs_of(os.path.join(TBDIR, w.get("profile", "")))
+        addr = str(p.get(f"mail.identity.{ident}.useremail", "") or "")
+        if addr:
+            return email.utils.formataddr((str(p.get(f"mail.identity.{ident}.fullName", "") or ""), addr))
+    return job.get("from") or ""
+
+
+def sent_copy(job, sent):
+    """The message as sent, for the hub user's Sent folder (bytes), and its Message-ID."""
+    mid = str((sent or {}).get("headerMessageId") or "").strip().strip("<>")
+    m = email.message.EmailMessage(policy=email.policy.SMTP)
+    m["From"] = job.get("sent_from") or job.get("from") or ""
+    to = job.get("to") or []
+    m["To"] = ", ".join(to if isinstance(to, list) else [to])
+    m["Subject"] = job.get("subject", "")
+    m["Date"] = email.utils.formatdate(localtime=False)
+    m["Message-ID"] = f"<{mid}>" if mid else email.utils.make_msgid(domain="mailhub.invalid")
+    rt = (job.get("reply_to") or "").strip().strip("<>")
+    if rt:
+        m["In-Reply-To"] = f"<{rt}>"
+        m["References"] = f"<{rt}>"
+    m["X-Mailhub-Sent-Copy"] = f"mailhub-tbsend {job.get('id', '')}"
+    m.set_content(job.get("body", "") or "")
+    return m.as_bytes(), m["Message-ID"]
+
+
+def file_in_sent(job, sent):
+    """Put a copy of a sent message in the hub user's Sent folder, once: None, or why not."""
+    user = job.get("user")
+    if not user or not re.match(r"^[A-Za-z0-9._-]+$", user):
+        return "no hub user"
+    data, mid = sent_copy(job, sent)
+    key = "id:" + mid
+    db = sqlite3.connect(DB, timeout=30)
+    try:
+        db.execute("CREATE TABLE IF NOT EXISTS done (user TEXT, folder TEXT, key TEXT, PRIMARY KEY (user, folder, key))")
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute("SELECT 1 FROM done WHERE user=? AND folder=? AND key=?", (user, SENT, key)).fetchone():
+            db.rollback()
+            return None                        # the relay brought Thunderbird's own copy already
+        frm = email.utils.parseaddr(job.get("sent_from") or "")[1]
+        with smtplib.LMTP(LMTP_HOST, LMTP_PORT, timeout=60) as s:
+            s.ehlo_or_helo_if_needed()
+            code, resp = s.mail(frm)
+            if code != 250:
+                raise RuntimeError(f"MAIL refused: {code} {resp!r}")
+            code, resp = s.docmd("RCPT", f"TO:<{user}+{SENT}>")
+            if code not in (250, 251):
+                raise RuntimeError(f"the store refused {user}+{SENT}: {code} {resp!r}")
+            code, resp = s.data(data)
+            if code != 250:
+                raise RuntimeError(f"DATA refused: {code} {resp!r}")
+        db.execute("INSERT OR IGNORE INTO done VALUES (?,?,?)", (user, SENT, key))
+        db.commit()
+        return None
+    except (OSError, smtplib.SMTPException, RuntimeError, sqlite3.Error) as e:
+        try:
+            db.rollback()
+        except sqlite3.Error:
+            pass
+        return str(e)[:300]
+    finally:
+        db.close()
 
 
 def identity_for(job):
@@ -170,6 +257,8 @@ class State:
             if not ident:
                 self.finish(name, job, False, {"error": why})
                 continue
+            job["sent_from"] = identity_from(job, ident)       # for the copy in the hub's Sent
+            write_json(d("active", name), job)
             to = job.get("to") or []
             return {"id": job.get("id") or name[:-5], "identity": ident,
                     "to": to if isinstance(to, list) else [to],
@@ -202,6 +291,11 @@ class State:
         if not name:
             return False
         extra = {"sent": result.get("sent")} if result.get("ok") else {"error": str(result.get("error"))[:500]}
+        if result.get("ok"):
+            why = file_in_sent(job, result.get("sent"))
+            extra["copy_in_sent"] = why or "yes"
+            if why:
+                log("no copy in Sent for", job.get("id"), why)
         self.finish(name, job, bool(result.get("ok")), extra)
         return True
 

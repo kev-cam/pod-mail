@@ -8,6 +8,8 @@
            ["^(https://(www\\.)?facebook\\.com/(?!nd/|profile\\.php|permalink\\.php|story\\.php|photo|watch)[^?#]*)[?#].*$", "\\1"]],
  "signed_out": "facebook\\.com/(login|checkpoint|recover|two_step_verification|r\\.php)",
  "sign_in": "https://www.facebook.com/login",
+ "images": "^https://([a-z0-9-]+\\.)*(fbcdn\\.net)/",
+ "max_images": 6,
  "max_links": 1,
  "min_text": 40
 }

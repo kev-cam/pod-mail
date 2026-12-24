@@ -1,7 +1,8 @@
 #!/bin/bash
 # Send test: a message put in the hub's send queue (the spool) is sent by
 # the desktop's Thunderbird, through the Mail hub sender add-on, from the
-# account relayed to the hub user, to a test SMTP server (test/smtpsink.py).
+# account relayed to the hub user, to a test SMTP server (test/smtpsink.py);
+# a copy of each goes in the hub user's Sent folder, once.
 # Everything is removed afterwards (KEEP=1 leaves it running).
 set -u
 HERE=$(cd "$(dirname "$0")/.." && pwd)
@@ -13,7 +14,7 @@ ok()  { echo "PASS  $*"; }
 bad() { echo "FAIL  $*"; fail=1; }
 
 cleanup() {
-  podman rm -f -t 2 $P-desktop $P-sink >/dev/null 2>&1
+  podman rm -f -t 2 $P-desktop $P-sink $P-store >/dev/null 2>&1
   podman volume rm -f $P-home $P-spool >/dev/null 2>&1
   podman network rm -f $NET >/dev/null 2>&1
   [ -n "${T:-}" ] && rm -rf "$T"
@@ -25,12 +26,16 @@ podman build -q -t localhost/mailhub-desktop:dev "$HERE/desktop" >/dev/null || e
 cleanup
 T=$(mktemp -d); chmod 755 "$T"
 [ "$KEEP" = 1 ] || trap cleanup EXIT
-mkdir -p "$T/keys" "$T/setup" "$T/relay" "$T/sink"; chmod 777 "$T/sink"; : > "$T/keys/authorized_keys"
+mkdir -p "$T/keys" "$T/setup" "$T/relay" "$T/sink" "$T/hub/rules"; chmod 777 "$T/sink"; : > "$T/keys/authorized_keys"
+printf 'simguru:{PLAIN}%s:5000:5000::/srv/mail/simguru::\n' "$(head -c 12 /dev/urandom | base64 | tr -d '/+=')" > "$T/hub/users"
+chmod 644 "$T/hub/users"
 
 podman network create $NET >/dev/null
 podman run -d --name $P-sink --network $NET --network-alias sink -v "$T/sink:/out:z" \
   -v "$HERE/test/smtpsink.py:/sink.py:ro,z" --entrypoint python3 localhost/mailhub-store:dev /sink.py /out 2525 >/dev/null
 
+podman run -d --name $P-store --network $NET --network-alias store -v "$T/hub:/etc/mailhub:z" \
+  -v $P-spool:/var/spool/mailhub localhost/mailhub-store:dev >/dev/null
 podman run -d --name $P-desktop --network $NET -v "$T/keys:/etc/mailhub-ssh:ro,z" -v "$T/setup:/etc/mailhub-setup:ro,z" \
   -v "$T/relay:/etc/mailhub-relay:ro,z" -v $P-home:/home/tb -v $P-spool:/var/spool/mailhub \
   localhost/mailhub-desktop:dev >/dev/null
@@ -117,9 +122,36 @@ else
 fi
 grep -qx 'friend@example.com\|<friend@example.com>' <(sed -n 2p "$T/sink/1.env") && ok "to the right recipient" || bad "envelope: $(cat "$T/sink/1.env" 2>&1)"
 
+sx() { podman exec -i $P-store "$@"; }
+sentbox() { sx doveadm fetch -u simguru "hdr" mailbox Sent 2>/dev/null; }
+copy_there() { sentbox | grep -q '^Subject: Hello from the hub'; }
+wait_for 30 copy_there && ok "a copy is in the hub user's Sent folder" || bad "Sent: $(sentbox | head -20) $(dx cat /var/spool/mailhub/send/sent/t1.json 2>&1)"
+h=$(sentbox)
+mid=$(grep -i '^Message-ID:' "$m" | head -1 | tr -d '\r' | cut -d' ' -f2)
+echo "$h" | grep -q '^From: Test Me <me@example.org>' && echo "$h" | grep -q '^To: friend@example.com' \
+  && [ -n "$mid" ] && echo "$h" | grep -qF "Message-ID: $mid" \
+  && ok "(from the identity it went out from, with the Message-ID it went out with)" || bad "copy: $h / sent $mid"
+[ "$(sx doveadm search -u simguru mailbox INBOX ALL | wc -l)" = 0 ] && ok "(and nothing in the INBOX, where the filters would see it)" \
+  || bad "INBOX: $(sx doveadm search -u simguru mailbox INBOX ALL)"
+# the relay has delivered Thunderbird's own copy of a message already: no second one
+dx runuser -u tb -- python3 -c '
+import importlib.machinery, sqlite3, sys
+db = sqlite3.connect("/home/tb/.mailhub-tbwatch.db")
+db.execute("CREATE TABLE IF NOT EXISTS done (user TEXT, folder TEXT, key TEXT, PRIMARY KEY (user, folder, key))")
+db.execute("INSERT OR IGNORE INTO done VALUES (?,?,?)", ("simguru", "Sent", "id:<relayed@example.org>"))
+db.commit()
+t = importlib.machinery.SourceFileLoader("tbsend", "/usr/local/bin/mailhub-tbsend").load_module()
+job = {"id": "r1", "user": "simguru", "to": ["x@example.com"], "subject": "Relayed already", "body": "b"}
+print(t.file_in_sent(job, {"headerMessageId": "relayed@example.org"}))' > "$T/r1.out" 2>&1
+grep -qx None "$T/r1.out" && ! sentbox | grep -q 'Relayed already' && ok "a message the relay brought to Sent already is not put there twice" \
+  || bad "relayed: $(cat "$T/r1.out") $(sentbox | grep Subject)"
+
 echo '{"id":"t2","user":"simguru","from":"other@example.org","to":["x@example.com"],"subject":"Second","body":"b"}' | job t2
 wait_for 60 sent t2 && grep -q '^From: other@example.org' "$T/sink/2.eml" 2>/dev/null \
   && ok "\"from\" picks the account's identity with that address" || bad "from identity: $(cat "$T/sink/2.eml" 2>&1 | head -5)"
+wait_for 30 sh -c "podman exec $P-store doveadm fetch -u simguru hdr mailbox Sent | grep -q '^Subject: Second'" \
+  && [ "$(sx doveadm search -u simguru mailbox Sent ALL | wc -l)" = 2 ] && sentbox | grep -q '^From: other@example.org' \
+  && ok "(its copy in Sent too, from that address: two there now)" || bad "Sent: $(sentbox | grep -e Subject -e From)"
 
 echo '{"id":"t3","user":"nobody","to":["x@example.com"],"subject":"Nope","body":"b"}' | job t3
 failed() { dx test -f /var/spool/mailhub/send/failed/$1.json; }

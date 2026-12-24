@@ -13,9 +13,12 @@
 # looks like) and a script, SITE.js: an async JavaScript function run in the
 # linked page, in the desktop's own browser (mailhub-browser, signed in to the
 # site by the owner), returning {title, author, text, comments: [{author,
-# text}]}. The links of a message are opened one by one (the first few), the
-# script run on each, and what it found written to SPOOL/expand/result/ID.json
-# for the hub, which puts it at the top of the message.
+# text}], images: [{src, alt}]}. The links of a message are opened one by one
+# (the first few), the script run on each, and what it found written to
+# SPOOL/expand/result/ID.json for the hub, which puts it at the top of the
+# message. The pictures (SITE.json "images": the site's picture servers, the
+# only place they are taken from, without the browser's cookies) come along
+# in the result, and go into the message inline.
 #
 # When a script fails, or finds too little, Claude (Claude Code, signed in
 # with the owner's subscription, as for mailhub-agent) is shown the script,
@@ -128,7 +131,10 @@ has loaded. ctx holds {url, subject, from}. It must return an object:
   {title: string, author: string, text: string, comments: [{author: string, text: string}]}
 text is the main content the email points at (the post, the article, the message), in full; comments are the
 comments shown with it (the one the email is about first, if it can be told), at most 20. Use "" or [] for what
-is not there. Set complete: true when text is short because the content itself is (a one-line message): the
+is not there. It may also return images: [{src: string, alt: string}], the addresses of the pictures that go
+with the content (a person's profile picture and cover photo and a few of their photos; a post's photos), at most
+six, largest first, never icons, emoji or other people's small avatars; the hub brings them into the email. If the
+script you are shown returns images, the new one must too. Set complete: true when text is short because the content itself is (a one-line message): the
 hub otherwise takes short text for a script that missed it. If the page shows the content is gone or not visible to the owner, return text "" and say so in
 title.
 
@@ -434,9 +440,56 @@ def actions_for(site, url):
 def clean_result(res):
     def s(v, n):
         return v.strip()[:n] if isinstance(v, str) else ""
+    imgs = [{"src": s(i.get("src"), 2000), "alt": s(i.get("alt"), 200)}
+            for i in (res.get("images") or [])[:20] if isinstance(i, dict) and s(i.get("src"), 2000)]
     return {"title": s(res.get("title"), 300), "author": s(res.get("author"), 200), "text": s(res.get("text"), 20000),
             "comments": [{"author": s(c.get("author"), 200), "text": s(c.get("text"), 3000)}
-                         for c in (res.get("comments") or [])[:20] if s(c.get("text"), 3000)]}
+                         for c in (res.get("comments") or [])[:20] if s(c.get("text"), 3000)],
+            "images": imgs}
+
+
+IMAGE_TYPES = {"image/jpeg", "image/png", "image/gif", "image/webp"}
+IMAGE_MAX = 3 << 20                        # bytes, one picture
+IMAGES_MAX = 8 << 20                       # bytes, all of a message's
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None                        # a picture that moves elsewhere is left out
+
+
+def fetch_images(site, sec, budget):
+    """Bring the pictures a script found (sec["images"]: [{src, alt}]) with the section, as
+    [{type, data (base64), alt}], so they show in the message without going to the site. Only
+    from the site's own picture servers (its "images" pattern), without the browser's cookies,
+    at most "max_images" of them; budget: [bytes left for the message]."""
+    import base64
+    pat, want = site.get("images"), sec.pop("images", None) or []
+    if not pat or not want:
+        return []
+    opener = urllib.request.build_opener(NoRedirect)
+    out, seen = [], set()
+    for im in want:
+        src = im.get("src", "")
+        if len(out) >= int(site.get("max_images", 6)) or budget[0] <= 0:
+            break
+        if src in seen or not re.search(pat, src):
+            continue
+        seen.add(src)
+        try:
+            req = urllib.request.Request(src, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64)",
+                                                       "Accept": "image/avif,image/webp,image/png,image/jpeg,*/*"})
+            with opener.open(req, timeout=15) as r:
+                typ = (r.headers.get_content_type() or "").lower()
+                data = r.read(min(IMAGE_MAX, budget[0]) + 1)
+        except Exception as e:
+            log(f"picture {src[:100]}: {e}")
+            continue
+        if typ not in IMAGE_TYPES or not data or len(data) > min(IMAGE_MAX, budget[0]):
+            continue
+        budget[0] -= len(data)
+        out.append({"type": typ, "data": base64.b64encode(data).decode(), "alt": im.get("alt", "")})
+    return out
 
 
 # ------------------------------------------------------------------ Claude
@@ -623,6 +676,7 @@ class Expander:
         self.status["browser"] = True
         ctx = {"subject": job.get("subject", ""), "from": frm}
         sections, errors = [], []
+        budget = [IMAGES_MAX]
         seen = {link_key(u) for u in links}
         for url in links:                  # grows with the posts a page links to (site "follow")
             ctx["url"] = url
@@ -640,14 +694,17 @@ class Expander:
                 log(f"{job['id']}: {name}: {url[:120]} led to {r['url'][:120]}: not read")
                 continue
             if "result" in r:
-                sections.append(dict(clean_result(r["result"]), url=clean_link(site, r["url"]),
-                                     actions=actions_for(site, r["url"])))
+                sec = dict(clean_result(r["result"]), url=clean_link(site, r["url"]), actions=actions_for(site, r["url"]))
+                sec["images"] = fetch_images(site, sec, budget)
+                sections.append(sec)
                 self.follow(site, r["result"], links, seen)
                 continue
             log(f"{job['id']}: {name} script ({origin}) on {url}: {r['error']}")
             fixed = self.rewrite(name, site, script, r, ctx, job)
             if fixed:
-                sections.append(dict(fixed[0], url=clean_link(site, r["url"]), actions=actions_for(site, r["url"])))
+                sec = dict(fixed[0], url=clean_link(site, r["url"]), actions=actions_for(site, r["url"]))
+                sec["images"] = fetch_images(site, sec, budget)
+                sections.append(sec)
                 self.follow(site, fixed[1], links, seen)
             else:
                 errors.append(r["error"])

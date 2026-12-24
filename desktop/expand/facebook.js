@@ -3,9 +3,10 @@
 // "See post", "View comments": never "Confirm" or "Add friend"), and it ends
 // on the page read here, whose address the hub puts with what is found:
 //  - a profile (a friend suggestion, "NAME: Suggested for you"): the name and
-//    the intro (lives in, from, works at, studied at, mutual friends);
+//    the intro (lives in, from, works at, studied at, mutual friends), and
+//    the profile picture, cover photo and a few photos;
 //  - anything else (a post, a photo, a comment, a memory, an event): the post
-//    with who wrote it, and the comments shown with it.
+//    with who wrote it, its photos, and the comments shown with it.
 // The starting script: when Facebook changes its pages and this finds too
 // little, Claude writes the next one (see mailhub-expand).
 async (ctx) => {
@@ -16,6 +17,32 @@ async (ctx) => {
   if (/this content isn.t available|this page isn.t available|link you followed may be broken/i.test(all))
     return {title: "Not available on Facebook", author: "", text: "", comments: []};
   const clean = t => t.replace(/^\(\d+\+?\)\s*/, "").replace(/\s*\|\s*Facebook\s*$/, "");
+  // The pictures under root that are photographs (large enough: not icons, emoji or small avatars),
+  // largest first: [{src, alt}]. The profile picture is an SVG <image>, the rest <img>.
+  const pictures = (root, n, first = [], skip = () => false) => {
+    const found = [], seen = new Set();
+    const add = (src, alt, w, h, rank) => {
+      if (!src || seen.has(src) || w < 120 || h < 120) return;
+      try { src = new URL(src, location.href).href; } catch (e) { return; }
+      if (!/^https?:/.test(src)) return;
+      seen.add(src);
+      found.push({src, alt: (alt || "").replace(/\s+/g, " ").trim().slice(0, 200), rank, area: w * h});
+    };
+    for (const [el, alt] of first) {
+      if (!el) continue;
+      const r = el.getBoundingClientRect();
+      const src = el.tagName.toLowerCase() === "image" ? (el.href && el.href.baseVal) || el.getAttribute("xlink:href")
+                                                       : el.currentSrc || el.src;
+      add(src, alt, Math.max(r.width, el.naturalWidth || 0), Math.max(r.height, el.naturalHeight || 0), 0);
+    }
+    for (const im of $$("img", root)) {
+      if (skip(im)) continue;
+      const r = im.getBoundingClientRect();
+      add(im.currentSrc || im.src, im.alt, Math.max(r.width, im.naturalWidth || 0), Math.max(r.height, im.naturalHeight || 0), 1);
+    }
+    found.sort((a, b) => a.rank - b.rank || b.area - a.area);
+    return found.slice(0, n).map(({src, alt}) => ({src, alt}));
+  };
   const u = new URL(location.href), p = u.pathname.replace(/\/$/, "");
   const profile = (p === "/profile.php" && !!u.searchParams.get("id")) || /^\/people\/[^/]+\/\d+$/.test(p) ||
     (/^\/[A-Za-z0-9.]+$/.test(p) &&
@@ -37,8 +64,15 @@ async (ctx) => {
       if (lines.length >= 15) break;
     }
     const head = /suggested for you/i.test(ctx.subject || "") ? "Suggested for you as a friend." : "";
+    // the profile picture and cover photo, then a few photos (the Photos card loads as the page scrolls)
+    const face = $$("svg image", main).find(im => im.getBoundingClientRect().width >= 120);
+    const cover = $("img[data-imgperflogname='profileCoverPhoto']", main);
+    window.scrollBy(0, 1400);
+    await sleep(1500);
+    window.scrollTo(0, 0);
+    const images = pictures(main, 6, [[face, `${name}: profile picture`], [cover, `${name}: cover photo`]]);
     return {title: name, author: "", text: [name, head, ...lines].filter(Boolean).join("\n"),
-            comments: [], complete: true};
+            comments: [], complete: true, images};
   }
 
   // A post (in a dialog over the page when it is a photo or a comment link).
@@ -64,6 +98,8 @@ async (ctx) => {
       author: (c.getAttribute("aria-label").match(/^comment by (.+?)( \d| a | an |$)/i) || [])[1] || "",
       text: $$("div[dir='auto']", c).map(text).filter(Boolean).join("\n") || text(c),
     }));
+  // the post's own photos (not those in its comments)
+  const images = pictures(post, 4, [], im => !!im.closest("[aria-label^='Comment by'], [aria-label^='comment by']"));
   return {title: clean(document.title) || ctx.subject || "", author, text: t, comments,
-          complete: !!t && t.length < 40};
+          complete: !!t && t.length < 40, images};
 }

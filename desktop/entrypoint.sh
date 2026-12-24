@@ -112,7 +112,8 @@ for d in $SPOOL $SPOOL/send $SPOOL/send/active $SPOOL/send/sent $SPOOL/send/fail
 done
 (
   while :; do
-    runuser -u tb -- env HOME=/home/tb MAILHUB_SPOOL=$SPOOL mailhub-tbsend || true
+    runuser -u tb -- env HOME=/home/tb MAILHUB_SPOOL=$SPOOL \
+      ${MAILHUB_STORE_HOST:+MAILHUB_STORE_HOST=$MAILHUB_STORE_HOST} mailhub-tbsend || true
     echo "mailhub-desktop: mailhub-tbsend ended; starting it again in 10 s" >&2
     sleep 10
   done

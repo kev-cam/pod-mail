@@ -9,8 +9,10 @@
 #             is appended to FAKE/posted.jsonl and shown on the page
 import http.server
 import json
+import struct
 import urllib.parse
 import os
+import zlib
 
 FAKE = os.environ.get("FAKE", "/fake")
 LONG = "This is the post text, long enough to count as a real post on this made-up site."
@@ -22,6 +24,21 @@ PAGES = {
     "3": f'<main><div class="zz-wrap"><div class="zz-body">{LONG} (three)</div></div></main>',
     "4": f'<main><section class="nx-card"><h4 class="nx-actor">Sam</h4><p class="nx-body">{LONG} (four)</p></section></main>',
 }
+
+
+def png(w, h, rgb):
+    """A plain one-colour PNG, w x h."""
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xffffffff)
+    rows = b"".join(b"\0" + bytes(rgb) * w for _ in range(h))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
+# the pictures on the made-up profile and post: a face, a photo, a post's photo, an icon (too small to keep),
+# and one that moves elsewhere (never followed)
+IMAGES = {"face.png": png(168, 168, (200, 120, 90)), "photo1.png": png(200, 150, (60, 140, 200)),
+          "post77.png": png(300, 200, (90, 180, 90)), "icon.png": png(16, 16, (0, 0, 0))}
 
 
 def posted(where):
@@ -79,10 +96,27 @@ class H(http.server.BaseHTTPRequestHandler):
                              .get(q, "/home"))
             self.end_headers()
             return
+        if path.startswith("/img/"):
+            name = path[5:]
+            if name == "moved.png":
+                self.send_response(302)
+                self.send_header("Location", "http://127.0.0.1:8099/img/photo1.png?moved")
+                self.end_headers()
+                return
+            if name not in IMAGES:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(IMAGES[name])))
+            self.end_headers()
+            self.wfile.write(IMAGES[name])
+            return
         if path == "/pat.poster/posts/77":
             return self.page('<div role="main"><div role="article" aria-label="Post"><h3><a href="/pat.poster">Pat Poster</a>'
                              '</h3><div data-ad-preview="message">Our team won the regional final, thanks to everyone'
-                             ' who came out to cheer on a cold night.</div><span>Like</span><span>Comment</span>'
+                             ' who came out to cheer on a cold night.</div><img src="/img/post77.png" alt="The team"><span>Like</span><span>Comment</span>'
                              '<div role="article" aria-label="Comment by Lee Friend 2 hours ago"><span>Lee Friend</span>'
                              '<div dir="auto">Congratulations, well deserved!</div></div></div></div>',
                              "Pat Poster - Our team won | Friends")
@@ -90,6 +124,9 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.page('<div role="banner">Friends</div><div role="main"><h1>(20+) Friends</h1><h1>Huimin Zhang</h1>'
                              '<div><span>Intro</span><ul><li>Lives in San Diego, California</li>'
                              '<li>Studied at Example University</li><li>12 mutual friends</li></ul></div>'
+                             '<svg width="168" height="168"><image href="/img/face.png" width="168" height="168"/></svg>'
+                             '<div>Photos</div><img src="/img/photo1.png" alt="At the beach"><img src="/img/icon.png">'
+                             '<img src="/img/moved.png" width="150" height="150" alt="Moved">'
                              '<div>Posts</div><div>Nothing to see here</div></div>', "Huimin Zhang | Friends")
         if path == "/home":
             return self.page(f'<main><article class="p5"><span class="author">Someone Else</span><div class="p5-text">'

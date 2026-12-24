@@ -105,7 +105,8 @@ import json, sys
 d = json.load(open(sys.argv[1]))
 d.update({"label": "Friends", "from": "^(suggest|notify)@friends\\.test$", "links": "^http://127\\.0\\.0\\.1:8099/nd/",
           "pages": "^http://127\\.0\\.0\\.1:8099/([A-Za-z0-9.]+|[A-Za-z0-9.]+/posts/\\d+)$",
-          "clean": [["^(http://127\\.0\\.0\\.1:8099/(?!nd/)[^?#]*)[?#].*$", "\\1"]]})
+          "clean": [["^(http://127\\.0\\.0\\.1:8099/(?!nd/)[^?#]*)[?#].*$", "\\1"]],
+          "images": "^http://127\\.0\\.0\\.1:8099/img/"})
 json.dump(d, open(sys.argv[2], "w"))
 PY
 cp "$HERE/desktop/expand/facebook.js" "$T/fake/sites/friends.js"
@@ -317,6 +318,9 @@ echo "$b" | grep -q "12 mutual friends" && echo "$b" | grep -q "Studied at Examp
 echo "$b" | grep -q 'href="http://127.0.0.1:8099/huimin.z"' && ! echo "$b" | grep -q "huimin.z?ref" \
   && ok "the person's own page is linked, without the tracking" || bad "link: $b"
 echo "$b" | grep -q "== Huimin Zhang" && ok "(headed with the person's name, not the site's own heading)" || bad "name: $b"
+[ "$(echo "$b" | grep -c '^\[image/png\] picture')" = 2 ] && echo "$b" | grep -q 'src="cid:img0\.' && echo "$b" | grep -q 'src="cid:img1\.' \
+  && echo "$b" | grep -q 'Huimin Zhang: profile picture' && echo "$b" | grep -q 'At the beach' && ! echo "$b" | grep -q 'alt="Moved"' \
+  && ok "(with the profile picture and a photo, inline; not the icon, nor a picture that moves elsewhere)" || bad "pictures: $b"
 # 8: another notification (a comment on a post): its "See post" link is opened, never its "Confirm request"
 sx python3 -c '
 import smtplib
@@ -337,6 +341,8 @@ echo "$b" | grep -q "by Pat Poster" && echo "$b" | grep -q "Lee Friend: Congratu
   && ok "(with who wrote it and its comment)" || bad "post body: $b"
 echo "$b" | grep -q 'href="http://127.0.0.1:8099/pat.poster/posts/77"' && ok "(the post itself is linked, without the tracking)" \
   || bad "post link: $b"
+[ "$(echo "$b" | grep -c '^\[image/png\] picture')" = 1 ] && echo "$b" | grep -q 'alt="The team"' \
+  && ok "(and its photo)" || bad "post picture: $b"
 [ ! -e "$T/fake/confirmed" ] && ok "a link that acts (Confirm request) is never opened" || bad "the Confirm link was opened"
 
 [ $fail = 0 ] && echo "ALL PASS" || { echo "SOME FAILED"; podman logs $P-store 2>&1 | grep -i expand | tail -10; podman logs $P-desktop 2>&1 | grep -i -e expand -e chrom | tail -15; }
