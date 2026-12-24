@@ -22,10 +22,13 @@ async (ctx) => {
   const pictures = (root, n, first = [], skip = () => false) => {
     const found = [], seen = new Set();
     const add = (src, alt, w, h, rank) => {
-      if (!src || seen.has(src) || w < 120 || h < 120) return;
-      try { src = new URL(src, location.href).href; } catch (e) { return; }
-      if (!/^https?:/.test(src)) return;
-      seen.add(src);
+      if (!src || w < 120 || h < 120) return;
+      let key;
+      try { const u = new URL(src, location.href); src = u.href; key = u.pathname.split("/").pop() || src; }
+      catch (e) { return; }
+      // one picture in two sizes has two addresses but one file name
+      if (!/^https?:/.test(src) || seen.has(key)) return;
+      seen.add(key);
       found.push({src, alt: (alt || "").replace(/\s+/g, " ").trim().slice(0, 200), rank, area: w * h});
     };
     for (const [el, alt] of first) {
