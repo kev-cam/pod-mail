@@ -172,8 +172,9 @@ users with filters.
 **Sending through Thunderbird** (`desktop/tbsend.py`, `desktop/tbsend/`).
 The hub's replies go out from the desktop's Thunderbird, from the account
 the mail came in on (the one relayed to that hub user), with that account's
-own sign-in, and are filed in its Sent folder (which the relay brings back
-to the hub). The store or the admin UI puts each message to send in
+own sign-in, and are filed in its Sent folder. A copy of each one sent
+also goes in the hub user's own Sent folder, once: when the account's Sent
+folder is relayed too, whichever of the two copies comes first is kept. The store or the admin UI puts each message to send in
 `/var/spool/mailhub/send/`; `mailhub-tbsend` hands them one at a time to the
 Mail hub sender add-on in Thunderbird (at 127.0.0.1:8095 in the desktop, for
 the add-on only), which opens it with Thunderbird's Reply when Thunderbird
@@ -219,6 +220,13 @@ acts, such as "Confirm request" or "This was me")
 and the kind of page it must end on (`pages`: a profile); the expanded
 message links the page it ended on, its tracking left off, so a friend
 suggestion points at the person's own page.
+A script may also return the pictures that go with what it read (Facebook:
+a person's profile picture, cover photo and a few photos; a post's
+photos). `mailhub-expand` downloads them, only from the site's own picture
+servers (`images`: Facebook's fbcdn.net), without the browser's cookies,
+not following redirects, at most `max_images` of them and 8 MB a message.
+They go into the expanded message inline, so they still show once the
+site's links expire.
 
 Mail a filter tags both **Expand** and **Agent** (or **Agent-draft**) goes to
 the agent once it is expanded, so Claude reads what is on the site, not the

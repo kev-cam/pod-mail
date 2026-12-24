@@ -1858,9 +1858,31 @@ def locate(user, message_id, mailbox_first=None):
     return (found[0]["mailbox"], int(found[0]["uid"])) if found else (None, None)
 
 
-def expanded_parts(res):
-    """(plain text, HTML) for the top of the message."""
-    plain, out = [], []
+IMAGE_TYPES = ("image/jpeg", "image/png", "image/gif", "image/webp")
+IMAGE_MAX = 3 << 20
+
+
+def section_images(sec, job_id, n0):
+    """[(content id, type, bytes, alt)]: the pictures the desktop brought with a section."""
+    import base64
+    import binascii
+    out = []
+    for im in (sec.get("images") or [])[:12]:
+        if not isinstance(im, dict) or im.get("type") not in IMAGE_TYPES:
+            continue
+        try:
+            data = base64.b64decode(im.get("data") or "", validate=True)
+        except (binascii.Error, ValueError, TypeError):
+            continue
+        if 0 < len(data) <= IMAGE_MAX:
+            cid = f"img{n0 + len(out)}.{job_id}@mailhub"
+            out.append((cid, im["type"], data, str(im.get("alt") or "")[:200]))
+    return out
+
+
+def expanded_parts(res, job_id="x"):
+    """(plain text, HTML, [(content id, type, bytes, alt)]) for the top of the message."""
+    plain, out, pics = [], [], []
     for sec in res.get("sections") or []:
         title, author, body = sec.get("title", ""), sec.get("author", ""), sec.get("text", "")
         plain.append(f"== {title or res.get('site', '')}" + (f" (by {author})" if author else ""))
@@ -1869,6 +1891,14 @@ def expanded_parts(res):
         if author:
             out.append(f"<p style='margin:0;color:#555'>by {html.escape(author)}</p>")
         out.append("<div style='white-space:pre-wrap;margin:0.5em 0'>" + html.escape(body) + "</div>")
+        imgs = section_images(sec, job_id, len(pics))
+        if imgs:
+            plain.append(f"({len(imgs)} picture{'s' if len(imgs) != 1 else ''} in the HTML part)")
+            out.append("<div style='margin:0.5em 0'>" + "".join(
+                f"<img src=\"cid:{cid}\" alt=\"{html.escape(alt, quote=True)}\" title=\"{html.escape(alt, quote=True)}\""
+                " style='max-width:240px;max-height:240px;margin:0 6px 6px 0;vertical-align:top;border-radius:4px'>"
+                for cid, _t, _d, alt in imgs) + "</div>")
+            pics += imgs
         comments = sec.get("comments") or []
         if comments:
             plain.append("-- comments:")
@@ -1887,10 +1917,11 @@ def expanded_parts(res):
     plain.append(note)
     page = ("<div style='font-family:sans-serif'>" + "".join(out) +
             f"<hr><p style='color:#777;font-size:smaller'>{html.escape(note)}</p></div>")
-    return "\n".join(plain) + "\n", page
+    return "\n".join(plain) + "\n", page, pics
 
 
 def build_expanded(raw, res, job_id):
+    from email.mime.image import MIMEImage
     from email.mime.message import MIMEMessage
     from email.mime.multipart import MIMEMultipart
     from email.mime.text import MIMEText
@@ -1900,10 +1931,21 @@ def build_expanded(raw, res, job_id):
         if k.lower() not in ("content-type", "content-transfer-encoding", "mime-version", "x-mailhub-expanded"):
             outer[k] = v
     outer["X-Mailhub-Expanded"] = job_id
-    plain, page = expanded_parts(res)
+    plain, page, pics = expanded_parts(res, job_id)
     alt = MIMEMultipart("alternative")
     alt.attach(MIMEText(plain, "plain", "utf-8"))
-    alt.attach(MIMEText(page, "html", "utf-8"))
+    if pics:
+        # the pictures inline (multipart/related), so they show without fetching anything
+        rel = MIMEMultipart("related")
+        rel.attach(MIMEText(page, "html", "utf-8"))
+        for i, (cid, typ, data, _alt) in enumerate(pics):
+            im = MIMEImage(data, _subtype=typ.split("/", 1)[1])
+            im["Content-ID"] = f"<{cid}>"
+            im.add_header("Content-Disposition", "inline", filename=f"picture{i + 1}.{typ.split('/', 1)[1].replace('jpeg', 'jpg')}")
+            rel.attach(im)
+        alt.attach(rel)
+    else:
+        alt.attach(MIMEText(page, "html", "utf-8"))
     outer.attach(alt)
     att = MIMEMessage(orig)
     att.add_header("Content-Disposition", "attachment", filename="original.eml")
