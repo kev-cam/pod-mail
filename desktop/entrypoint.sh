@@ -1,6 +1,7 @@
 #!/bin/sh
-# mailhub desktop: start the Xpra session with Thunderbird as user tb, then
-# sshd in the foreground. The session is started again if it ends.
+# mailhub desktop: start the session with Thunderbird as user tb (in our
+# TightVNC when the image has it, else Xpra; see below), then sshd in the
+# foreground. The session is started again if it ends.
 set -eu
 mkdir -p /run/sshd /etc/ssh/keys
 for t in ed25519 rsa; do   # host keys kept in a volume: clients see the same host
@@ -153,14 +154,36 @@ fi
     sleep 10
   done
 ) &
+# The session (:100): in our TightVNC when the image has it (Xtightvnc -xpra:
+# Xpra clients attach as before, and a VNC viewer can see the whole desktop
+# through an ssh tunnel to 127.0.0.1:5900), else a stock Xpra server.
+# MAILHUB_DESKTOP_SERVER: auto (the default), tightvnc or xpra.
+SERVER=${MAILHUB_DESKTOP_SERVER:-auto}
+case $SERVER in
+  auto) if command -v Xtightvnc >/dev/null; then SERVER=tightvnc; else SERVER=xpra; fi ;;
+  tightvnc) command -v Xtightvnc >/dev/null \
+              || { echo "mailhub-desktop: this image has no TightVNC; the session is Xpra's" >&2; SERVER=xpra; } ;;
+  xpra) ;;
+  *) echo "mailhub-desktop: MAILHUB_DESKTOP_SERVER=$SERVER is not auto, tightvnc or xpra; the session is Xpra's" >&2
+     SERVER=xpra ;;
+esac
+echo "$SERVER" > /run/mailhub-desktop-server; chmod 644 /run/mailhub-desktop-server
+cp /run/mailhub-desktop-server $SPOOL/status/desktop-server 2>/dev/null || true   # for the admin pages
+echo "mailhub-desktop: the session is $SERVER's" >&2
 (
   while :; do
     rm -f /tmp/.X100-lock /tmp/.X11-unix/X100
-    runuser -u tb -- env HOME=/home/tb USER=tb XDG_RUNTIME_DIR=/run/user/1000 BROWSER=firefox-esr \
-      xpra start :100 --daemon=no --start-child=mailhub-thunderbird $BROWSER_CHILD --start="mailhub-admin-ui --if-setup" \
-        --exit-with-children=no \
-        --html=off ${MAILHUB_XPRA_OPTS:-} || true
-    echo "mailhub-desktop: xpra session ended; starting it again in 5 s" >&2
+    if [ $SERVER = tightvnc ]; then
+      runuser -u tb -- env HOME=/home/tb USER=tb XDG_RUNTIME_DIR=/run/user/1000 BROWSER=firefox-esr \
+        ${MAILHUB_VNC_GEOMETRY:+MAILHUB_VNC_GEOMETRY=$MAILHUB_VNC_GEOMETRY} ${MAILHUB_VNC_WM:+MAILHUB_VNC_WM=$MAILHUB_VNC_WM} \
+        mailhub-vnc-session :100 mailhub-thunderbird ${BROWSER_CHILD:+mailhub-browser} "mailhub-admin-ui --if-setup" || true
+    else
+      runuser -u tb -- env HOME=/home/tb USER=tb XDG_RUNTIME_DIR=/run/user/1000 BROWSER=firefox-esr \
+        xpra start :100 --daemon=no --start-child=mailhub-thunderbird $BROWSER_CHILD --start="mailhub-admin-ui --if-setup" \
+          --exit-with-children=no \
+          --html=off ${MAILHUB_XPRA_OPTS:-} || true
+    fi
+    echo "mailhub-desktop: $SERVER session ended; starting it again in 5 s" >&2
     sleep 5
   done
 ) &

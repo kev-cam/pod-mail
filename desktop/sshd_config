@@ -1,4 +1,4 @@
-# mailhub desktop: ssh is only the way in to the Xpra session.
+# mailhub desktop: ssh is only the way in to the session (Xpra, or VNC through a tunnel).
 Port 22
 HostKey /etc/ssh/keys/ssh_host_ed25519_key
 HostKey /etc/ssh/keys/ssh_host_rsa_key
@@ -27,6 +27,13 @@ Subsystem sftp internal-sftp
 # address, so per-source penalties (OpenSSH 9.8+) would let one client's
 # failed attempts lock everyone out. Sign-in is by key only.
 PerSourcePenalties no
+
+# tb: a VNC viewer's tunnel to the TightVNC session (127.0.0.1:5900 in here,
+# when the session runs in TightVNC), and nowhere else:
+#   ssh -p PORT -L 5900:127.0.0.1:5900 tb@HOST, then a viewer on localhost:5900
+Match User tb
+    AllowTcpForwarding local
+    PermitOpen 127.0.0.1:5900 localhost:5900
 
 # signin (the same desktop keys, while the admin's ssh_signin is on): prints a
 # one-time admin sign-in link, and forwards to the admin pages and the hub's

@@ -1,5 +1,6 @@
 #!/bin/bash
-# Desktop test: Thunderbird in Xpra, reached over ssh with the keys in a
+# Desktop test: Thunderbird in the session (our TightVNC's Xtightvnc -xpra, or
+# with MAILHUB_TEST_DESKTOP_SERVER=xpra a stock Xpra server), reached over ssh with the keys in a
 # mounted desktop-keys directory (filled by deploy/desktop-keys.sh). A store, the desktop, and an Xpra client in
 # a third container on a private network. Everything is removed afterwards
 # (KEEP=1 leaves it running).
@@ -50,7 +51,9 @@ mkdir -p -m 700 "$T/setup"; echo testkey123 > "$T/setup/token"; chmod 600 "$T/se
 mkdir -p -m 755 "$T/relay"
 podman run -d --name $P-desktop --network $NET -v "$KD:/etc/mailhub-ssh:ro,z" -v "$T/setup:/etc/mailhub-setup:ro,z" \
   -v "$T/relay:/etc/mailhub-relay:ro,z" \
-  -v $P-home:/home/tb -v $P-hostkeys:/etc/ssh/keys -p 127.0.0.1:12222:22 localhost/mailhub-desktop:dev >/dev/null
+  -v $P-home:/home/tb -v $P-hostkeys:/etc/ssh/keys -p 127.0.0.1:12222:22 \
+  ${MAILHUB_TEST_DESKTOP_SERVER:+-e MAILHUB_DESKTOP_SERVER=$MAILHUB_TEST_DESKTOP_SERVER} localhost/mailhub-desktop:dev >/dev/null
+WANT=${MAILHUB_TEST_DESKTOP_SERVER:-tightvnc}
 
 SSHO=(-p 12222 -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=10)
 as() { local key=$1 user=$2; shift 2; ssh -i "$T/$key" -o IdentitiesOnly=yes "${SSHO[@]}" "$user@127.0.0.1" "$@"; }
@@ -69,7 +72,9 @@ as key tb 'grep -q "^Exec=mailhub-admin-ui" /usr/share/applications/mailhub-admi
 as key tb 'pkill -f firefox-esr' || true
 rm -f "$T/setup/token"
 wait_for 10 as key tb '! test -e /run/user/1000/mailhub-setup-token' && ok "a used setup key is dropped from the session" || bad "stale setup key kept"
-as key tb 'xpra list' 2>/dev/null | grep -q 'LIVE session at :100' && ok "Xpra session :100 is live" || bad "xpra list"
+[ "$(as key tb cat /run/mailhub-desktop-server 2>/dev/null)" = "$WANT" ] && ok "the session is $WANT's" \
+  || bad "session server: $(as key tb cat /run/mailhub-desktop-server 2>&1) (wanted $WANT)"
+as key tb 'xpra list' 2>/dev/null | grep -q 'LIVE session at :100' && ok "Xpra session :100 is live" || bad "xpra list: $(as key tb 'xpra list' 2>&1 | tail -3)"
 as key tb 'xdg-mime query default x-scheme-handler/https' 2>/dev/null | grep -q '^firefox-esr.desktop$' \
   && ok "web links go to Firefox ESR" || bad "default browser: $(as key tb 'xdg-mime query default x-scheme-handler/https' 2>&1)"
 as key tb 'DISPLAY=:100 xdg-open https://accounts.google.com/ >/dev/null 2>&1 &' 2>/dev/null
@@ -90,19 +95,27 @@ as opt tb true 2>/dev/null && bad "the key with options got in" || ok "a host ke
 
 as key tb -W $P-store:143 </dev/null 2>/dev/null | head -c 4 | grep -q . && bad "port forwarding allowed" \
   || ok "ssh forwarding is refused"
+if [ "$WANT" = tightvnc ]; then
+  # a VNC viewer's way in: a tunnel to the session's VNC port, the one place tb may forward to
+  rfb=$( (sleep 3) | as key tb -W 127.0.0.1:5900 2>/dev/null | head -c 12)
+  case "$rfb" in RFB\ 003.*) ok "a VNC viewer reaches the desktop through ssh ($rfb)";;
+                 *) bad "VNC through ssh: '$rfb'";; esac
+fi
 as key tb "timeout 3 bash -c 'echo > /dev/tcp/$P-store/143'" 2>"$T/imap.err" && ok "the store's IMAP is reachable from the desktop" \
   || bad "store IMAP from the desktop: $(cat "$T/imap.err")"
 
 # A real client: Xpra attaches over ssh (as a user's client would), from another container
 podman run -d --name $P-client --network $NET -v "$T/key:/k:ro" localhost/mailhub-xpraclient:dev sh -c \
-  "xvfb-run -a xpra attach ssh://tb@$P-desktop:22/ --ssh='ssh -i /k -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null' \
+  "xvfb-run -n 99 -s '-screen 0 1920x1200x24' xpra attach ssh://tb@$P-desktop:22/ --ssh='ssh -i /k -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null' \
      --speaker=off --microphone=off --webcam=no --notifications=no --tray=no" >/dev/null
 attached() { podman logs $P-client 2>&1 | grep -qi 'attached to'; }
 if wait_for 60 attached; then ok "Xpra client attached over ssh"; else bad "xpra attach: $(podman logs $P-client 2>&1 | tail -5)"; fi
-# with a client attached the Thunderbird window is shown: grab it
-shot() { as key tb 'rm -f /tmp/shot.png; xpra screenshot /tmp/shot.png :100 >/dev/null 2>&1; stat -c %s /tmp/shot.png' 2>/dev/null > "$T/shot.size"
-         [ "$(cat "$T/shot.size")" -gt 1000 ] 2>/dev/null; }
-wait_for 30 shot && ok "the client is shown Thunderbird's window (screenshot $(cat "$T/shot.size") bytes)" || bad "screenshot while attached"
+# with a client attached, Thunderbird's window is one of the client's own windows
+# (xvfb-run gives its display a cookie, in its own temporary directory)
+cwins() { podman exec $P-client sh -c 'DISPLAY=:99 XAUTHORITY=$(ls /tmp/xvfb-run.*/Xauthority | head -1) xwininfo -root -tree'; }
+shown() { cwins 2>/dev/null | grep -i -q 'thunderbird'; }
+wait_for 60 shown && ok "the client is shown Thunderbird's window" \
+  || bad "no Thunderbird window at the client: $(cwins 2>&1 | grep '"' | head -8)"
 podman rm -f -t 2 $P-client >/dev/null 2>&1
 
 as key tb 'pkill -x thunderbird || pkill -f /usr/lib/thunderbird/thunderbird' >/dev/null 2>&1

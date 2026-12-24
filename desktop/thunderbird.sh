@@ -26,7 +26,9 @@ install_addon() {
     for x in $ADDONS/*.xpi; do
       [ -r "$x" ] || continue
       a=$(basename "$x")
-      cmp -s "$x" "$p/extensions/$a" || { cp "$x" "$p/extensions/$a"; NEW="$NEW $p/extensions/$a"; }
+      cmp -s "$x" "$p/extensions/$a" || cp "$x" "$p/extensions/$a"
+      # not taken in yet (new, or Thunderbird was stopped before it got to it)
+      [ "$p/extensions.json" -nt "$p/extensions/$a" ] || NEW="$NEW $p/extensions/$a"
     done
     touch "$p/user.js"
     sed -i '/^\/\/ mailhub-send begin/,/^\/\/ mailhub-send end/d' "$p/user.js"

@@ -46,54 +46,60 @@ wait_for() { # timeout cmd...
 }
 dx() { podman exec -i $P-desktop "$@"; }
 
-# Thunderbird makes its profile at the first start; then (held, as the relay
-# does it) it is given one account whose mail goes out through the sink
+# Thunderbird makes its profile at the first start, and the desktop gives it
+# the store's users' "Hub filters" accounts; then (held, as the relay does it)
+# it is given one account more, whose mail goes out through the sink. Its
+# numbers are its own (account9, server9, id8, id9, smtp9), and it is added
+# to the accounts there, so the desktop's own are left alone.
 profile() { dx sh -c 'ls -d /home/tb/.thunderbird/*.default-default | head -1'; }
 wait_for 60 dx sh -c 'ls /home/tb/.thunderbird/*.default-default/prefs.js' || bad "Thunderbird made no profile"
 PROF=$(profile)
-dx sh -c "install -o tb -m 600 /dev/null /run/user/1000/mailhub-tb-hold; pkill -u tb -f '^/usr/lib/thunderbird/thunderbird'; sleep 3; pkill -9 -u tb -f '^/usr/lib/thunderbird/thunderbird'; true"
-sleep 2
-dx sh -c "cat >> $PROF/prefs.js" <<'PREFS'
-user_pref("mail.accountmanager.accounts", "account1,account2");
-user_pref("mail.accountmanager.defaultaccount", "account1");
-user_pref("mail.accountmanager.localfoldersserver", "server2");
-user_pref("mail.account.account1.server", "server1");
-user_pref("mail.account.account2.server", "server2");
-user_pref("mail.server.server1.type", "pop3");
-user_pref("mail.server.server1.hostname", "sink");
-user_pref("mail.server.server1.port", 1110);
-user_pref("mail.server.server1.userName", "me");
-user_pref("mail.server.server1.name", "me@example.org");
-user_pref("mail.server.server1.login_at_startup", false);
-user_pref("mail.server.server1.check_new_mail", false);
-user_pref("mail.server.server1.directory-rel", "[ProfD]Mail/sink");
-user_pref("mail.server.server2.type", "none");
-user_pref("mail.server.server2.hostname", "Local Folders");
-user_pref("mail.server.server2.userName", "nobody");
-user_pref("mail.server.server2.name", "Local Folders");
-user_pref("mail.server.server2.directory-rel", "[ProfD]Mail/Local Folders");
-user_pref("mail.identity.id1.useremail", "me@example.org");
-user_pref("mail.identity.id1.fullName", "Test Me");
-user_pref("mail.identity.id1.smtpServer", "smtp1");
-user_pref("mail.identity.id1.valid", true);
-user_pref("mail.identity.id2.useremail", "other@example.org");
-user_pref("mail.identity.id2.smtpServer", "smtp1");
-user_pref("mail.identity.id2.valid", true);
-user_pref("mail.account.account1.identities", "id1,id2");
-user_pref("mail.smtpservers", "smtp1");
-user_pref("mail.smtp.defaultserver", "smtp1");
-user_pref("mail.smtpserver.smtp1.hostname", "sink");
-user_pref("mail.smtpserver.smtp1.port", 2525);
-user_pref("mail.smtpserver.smtp1.authMethod", 1);
-user_pref("mail.smtpserver.smtp1.try_ssl", 0);
-user_pref("mail.smtpserver.smtp1.type", "smtp");
-user_pref("mail.smtpserver.smtp1.username", "");
+wait_for 90 dx grep -q mailhub_filters $PROF/prefs.js || bad "the Hub filters account was not added"
+wait_for 30 dx sh -c '! test -e /run/user/1000/mailhub-tb-hold'
+# held, Thunderbird is stopped until it has stayed stopped a while (one starting as the hold was
+# made would otherwise run on, with the profile as it was)
+dx sh -c 'install -o tb -m 600 /dev/null /run/user/1000/mailhub-tb-hold; quiet=0; n=0
+  while [ $quiet -lt 4 ] && [ $n -lt 60 ]; do
+    if pgrep -u tb -f "^/usr/lib/thunderbird/thunderbird" >/dev/null; then
+      quiet=0; pkill -u tb -f "^/usr/lib/thunderbird/thunderbird"; [ $n -gt 5 ] && pkill -9 -u tb -f "^/usr/lib/thunderbird/thunderbird"
+    else quiet=$((quiet + 1)); fi
+    sleep 1; n=$((n + 1))
+  done; true'
+ACCTS=$(dx sed -n 's/^user_pref("mail.accountmanager.accounts", "\(.*\)");$/\1/p' $PROF/prefs.js | tail -1)
+dx sh -c "cat >> $PROF/prefs.js" <<PREFS
+user_pref("mail.accountmanager.accounts", "account9${ACCTS:+,$ACCTS}");
+user_pref("mail.accountmanager.defaultaccount", "account9");
+user_pref("mail.account.account9.server", "server9");
+user_pref("mail.server.server9.type", "pop3");
+user_pref("mail.server.server9.hostname", "sink");
+user_pref("mail.server.server9.port", 1110);
+user_pref("mail.server.server9.userName", "me");
+user_pref("mail.server.server9.name", "me@example.org");
+user_pref("mail.server.server9.login_at_startup", false);
+user_pref("mail.server.server9.check_new_mail", false);
+user_pref("mail.server.server9.directory-rel", "[ProfD]Mail/sink");
+user_pref("mail.identity.id9.useremail", "me@example.org");
+user_pref("mail.identity.id9.fullName", "Test Me");
+user_pref("mail.identity.id9.smtpServer", "smtp9");
+user_pref("mail.identity.id9.valid", true);
+user_pref("mail.identity.id8.useremail", "other@example.org");
+user_pref("mail.identity.id8.smtpServer", "smtp9");
+user_pref("mail.identity.id8.valid", true);
+user_pref("mail.account.account9.identities", "id9,id8");
+user_pref("mail.smtpservers", "smtp9");
+user_pref("mail.smtp.defaultserver", "smtp9");
+user_pref("mail.smtpserver.smtp9.hostname", "sink");
+user_pref("mail.smtpserver.smtp9.port", 2525);
+user_pref("mail.smtpserver.smtp9.authMethod", 1);
+user_pref("mail.smtpserver.smtp9.try_ssl", 0);
+user_pref("mail.smtpserver.smtp9.type", "smtp");
+user_pref("mail.smtpserver.smtp9.username", "");
 user_pref("mail.shell.checkDefaultClient", false);
 user_pref("mail.provider.enabled", false);
 user_pref("mailnews.start_page.enabled", false);
 user_pref("mail.rights.version", 1);
 PREFS
-printf '{"watch":[{"profile":"%s","server":"server1","label":"me","dir":"%s/Mail/sink","deliver":"simguru"}]}\n' \
+printf '{"watch":[{"profile":"%s","server":"server9","label":"me","dir":"%s/Mail/sink","deliver":"simguru"}]}\n' \
   "$(basename "$PROF")" "$PROF" | dx sh -c 'cat > /home/tb/.mailhub-watch.json; chown tb /home/tb/.mailhub-watch.json'
 dx rm -f /run/user/1000/mailhub-tb-hold
 polled() { dx python3 -c 'import json,sys; sys.exit(0 if json.load(open("/var/spool/mailhub/status/tbsend.json")).get("addon_polled") else 1)'; }

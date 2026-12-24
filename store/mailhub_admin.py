@@ -2908,6 +2908,15 @@ each account is added with its own password here, which the fetcher keeps.</p>
         addr = os.environ.get("MAILHUB_DESKTOP", "")
         attach = (f"<p>To connect: <code>xpra attach ssh://tb@{esc(addr.rpartition(':')[0])}:{esc(addr.rpartition(':')[2])}/</code>"
                   " on the hub's host, or add <code>--ssh=\"ssh -J you@host\"</code> from elsewhere.</p>") if addr else ""
+        try:
+            with open(os.path.join(SPOOL, "status", "desktop-server")) as f:
+                server = f.read().strip()
+        except OSError:
+            server = ""
+        if addr and server == "tightvnc":
+            attach += (f"<p>The desktop runs in TightVNC, so a VNC viewer can show the whole of it: "
+                       f"<code>ssh -p {esc(addr.rpartition(':')[2])} -N -L 5900:127.0.0.1:5900 tb@{esc(addr.rpartition(':')[0])}</code>"
+                       ", then the viewer on <code>localhost:5900</code> (no VNC password: the key is the way in).</p>")
         cmd = self.signin_command()
         chk = lambda k: f"<input type=checkbox name={k} value=yes{' checked' if opts[k] else ''}>"
         how = ""

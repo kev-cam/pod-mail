@@ -411,8 +411,24 @@ from anywhere with an Xpra client over ssh:
     xpra attach ssh://tb@127.0.0.1:2222/                                # on the host
     xpra attach ssh://tb@127.0.0.1:2222/ --ssh="ssh -J dkc@host"        # from elsewhere
 
+- The session runs in our TightVNC
+  ([kev-cam/TightVNC](https://github.com/kev-cam/TightVNC), built into the
+  image at a pinned commit): `Xtightvnc :100 -xpra`, one X server two ways.
+  Xpra clients (the stock one, or xpra-tools' `xpra-view`) attach to it as
+  above and are shown its windows one by one; a VNC viewer is shown the
+  whole desktop through an ssh tunnel to its VNC port, which listens in the
+  desktop only and has no VNC password (the ssh key is the way in):
+
+      ssh -p 2222 -N -L 5900:127.0.0.1:5900 tb@127.0.0.1             # then a viewer on localhost:5900
+
+  The screen is 2560x1440 (`MAILHUB_VNC_GEOMETRY`); with no window manager
+  the server keeps windows side by side, so all of each one reaches an Xpra
+  client. `MAILHUB_DESKTOP_SERVER=xpra` (to `deploy/install.sh`) runs a stock
+  Xpra server instead, as does an image whose TightVNC did not build (the
+  build's log is kept in `/usr/local/share/doc/mailhub/`); the desktop says
+  which in `/run/mailhub-desktop-server`.
 - The login is `tb`, by ssh key only (no passwords, no root, no
-  forwarding), and `signin` for admin sign-in links (below). The keys are the hub's own list,
+  forwarding but the VNC tunnel above), and `signin` for admin sign-in links (below). The keys are the hub's own list,
   `SITE/desktop-keys/authorized_keys`, managed under *Desktop keys* in the
   admin interface (which shows SHA256 fingerprints and refuses private keys,
   keys with options and RSA under 2048 bits). The directory is mounted
@@ -457,7 +473,9 @@ from anywhere with an Xpra client over ssh:
 - Firefox ESR is the session's browser: links, and web sign-ins such as
   Gmail's OAuth, open as another window of the session (`xdg-open`, the
   `mimeapps.list` defaults, `BROWSER`).
-- Xpra comes from xpra.org's repository (Debian 13 does not package it).
+- Xpra comes from xpra.org's repository (Debian 13 does not package it). TightVNC is
+  built in its own stage of `desktop/Containerfile` (`TIGHTVNC_REF`; `TIGHTVNC=no`
+  leaves it out).
 
 ## Deploy
 
@@ -596,7 +614,7 @@ without asking Claude; drafts (Claude unsure, or Agent-draft) wait and are
 not sent; a rule catching nearly everything is refused; three failures are
 logged; a user without agent settings is left alone.
 
-    bash test/run-desktop.sh      # Thunderbird over Xpra/ssh
+    bash test/run-desktop.sh      # Thunderbird over Xpra/ssh (TightVNC; MAILHUB_TEST_DESKTOP_SERVER=xpra for Xpra's)
 
 A store, the desktop with a mounted desktop-keys directory, and an Xpra
 client in a third container. Checks: `deploy/desktop-keys.sh` copying a key

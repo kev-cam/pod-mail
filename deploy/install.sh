@@ -41,6 +41,10 @@
 #                          127.0.0.1:10180; empty: no admin UI)
 #   MAILHUB_DESKTOP_PUBLISH  where the Thunderbird desktop's ssh is published
 #                          (default 127.0.0.1:2222; empty: no desktop)
+#   MAILHUB_DESKTOP_SERVER the desktop's session: auto (the default: our
+#                          TightVNC, Xtightvnc -xpra, when the image has it,
+#                          else Xpra), tightvnc or xpra
+#   MAILHUB_VNC_GEOMETRY   the TightVNC session's screen (default 2560x1440)
 #   MAILHUB_XPRA_HOSTS     more find-xpra hosts.d directories to list the
 #                          desktop in (it always goes in your own)
 #   MAILHUB_LOCAL_KEYS     files to copy desktop keys from (default
@@ -266,7 +270,7 @@ if [ -n "$DESKTOP" ]; then
   esac
   grep -q '^[a-z]' "$SITE/desktop-keys/authorized_keys" \
     || echo "install: no desktop keys yet: add one under Desktop keys in the admin UI" >&2
-  echo "== build $DIMG (Thunderbird + Xpra; the first build takes a while)"
+  echo "== build $DIMG (Thunderbird, TightVNC + Xpra; the first build takes a while)"
   podman build -q -t $DIMG "$HERE/desktop" >/dev/null
   for v in desktop-home desktop-hostkeys; do
     cat > "$Q/$N-$v.volume" <<EOF
@@ -311,7 +315,7 @@ EOF
   # The key directory is mounted (not the file), so the admin UI's
   # replace-by-rename is seen at the next sign-in.
   cat > "$Q/$N-desktop.container" <<EOF
-# pod-mail desktop: Thunderbird in Xpra, over ssh with the keys in $SITE/desktop-keys (written by deploy/install.sh)
+# pod-mail desktop: Thunderbird in TightVNC or Xpra, over ssh with the keys in $SITE/desktop-keys (written by deploy/install.sh)
 [Unit]
 Description=pod-mail Thunderbird desktop ($N)
 Requires=$N-store.service
@@ -338,6 +342,8 @@ Environment=MAILHUB_HELP_USER=$ME
 Environment=MAILHUB_HELP_ADMIN=$ADMIN
 Environment=MAILHUB_HELP_IMAP=$IMAP
 Environment=MAILHUB_HELP_DESKTOP=$DESKTOP
+${MAILHUB_DESKTOP_SERVER:+Environment=MAILHUB_DESKTOP_SERVER=$MAILHUB_DESKTOP_SERVER}
+${MAILHUB_VNC_GEOMETRY:+Environment=MAILHUB_VNC_GEOMETRY=$MAILHUB_VNC_GEOMETRY}
 
 [Service]
 Restart=always
@@ -455,6 +461,7 @@ if [ -n "$DESKTOP" ]; then
   echo "== Thunderbird: xpra attach ssh://tb@${DESKTOP%:*}:${DESKTOP##*:}/   (keys: Desktop keys in the admin UI)"
   echo "   from another machine: xpra attach ssh://tb@${DESKTOP%:*}:${DESKTOP##*:}/ --ssh=\"ssh -J $ME@$(hostname)\""
   echo "   in Thunderbird the hub is IMAP server 'store', port 143, no encryption, your mail login"
+  echo "   or a VNC viewer (the TightVNC session): ssh -p ${DESKTOP##*:} -N -L 5900:127.0.0.1:5900 tb@${DESKTOP%:*}, then localhost:5900"
 fi
 if [ -n "$IMAPS" ]; then
   echo "== IMAP over TLS for other machines: $HOSTNAME_ port ${IMAPS##*:} (${IMAPS%:*}); settings: Users -> Mail setup"
