@@ -77,7 +77,7 @@ class H(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             return
         if path == "/u/huimin.z":
-            return self.page('<div role="banner">Friends</div><div role="main"><h1>Huimin Zhang</h1>'
+            return self.page('<div role="banner">Friends</div><div role="main"><h1>(20+) Friends</h1><h1>Huimin Zhang</h1>'
                              '<div><span>Intro</span><ul><li>Lives in San Diego, California</li>'
                              '<li>Studied at Example University</li><li>12 mutual friends</li></ul></div>'
                              '<div>Posts</div><div>Nothing to see here</div></div>', "Huimin Zhang | Friends")

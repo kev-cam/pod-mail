@@ -316,6 +316,7 @@ echo "$b" | grep -q "12 mutual friends" && echo "$b" | grep -q "Studied at Examp
   && ! echo "$b" | grep -q "Nothing to see here" && ok "(its intro and mutual friends, not the rest of the page)" || bad "intro: $b"
 echo "$b" | grep -q 'href="http://127.0.0.1:8099/u/huimin.z"' && ! echo "$b" | grep -q "u/huimin.z?ref" \
   && ok "the person's own page is linked, without the tracking" || bad "link: $b"
+echo "$b" | grep -q "== Huimin Zhang" && ok "(headed with the person's name, not the site's own heading)" || bad "name: $b"
 
 [ $fail = 0 ] && echo "ALL PASS" || { echo "SOME FAILED"; podman logs $P-store 2>&1 | grep -i expand | tail -10; podman logs $P-desktop 2>&1 | grep -i -e expand -e chrom | tail -15; }
 exit $fail
