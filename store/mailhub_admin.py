@@ -1669,44 +1669,97 @@ a mail user (a mail login, never a system account), and signs in here with this 
 <button>Add user</button></fieldset></form>"""
         self.page("Users", body, sess, "/users", self.msg_from_query())
 
+    def tls_fingerprint(self):
+        """SHA-256 fingerprint of the store's network certificate (SITE/tls), or None."""
+        try:
+            pem = open(os.path.join(self.app.site.root, "tls", "cert.pem")).read()
+            der = ssl.PEM_cert_to_DER_cert(pem)
+        except (OSError, ValueError):
+            return None
+        h = hashlib.sha256(der).hexdigest().upper()
+        return ":".join(h[i:i + 2] for i in range(0, len(h), 2))
+
     def mail_setup_page(self, sess):
-        """How to read a mail user's mail with an IMAP client: in the desktop,
-        on the hub's host, and from elsewhere through the signin ssh login."""
+        """How to read a mail user's mail with an IMAP client: over the network
+        (IMAP over TLS), in the desktop, on the hub's host, and through the
+        signin ssh login."""
         u = self.query().get("user", "")
         if u not in self.app.site.users():
             return self.flash("/users", "err", "no such user")
         imap = os.environ.get("MAILHUB_IMAP", "")
+        imaps = os.environ.get("MAILHUB_IMAPS", "")
         host = os.environ.get("MAILHUB_HOST", "") or "HOST"
+        fqdn = os.environ.get("MAILHUB_FQDN", "")
+        name = fqdn if fqdn and fqdn != host and not fqdn.startswith("localhost") else host
         desk = os.environ.get("MAILHUB_DESKTOP", "")
-        dhost, _, dport = desk.rpartition(":")
-        if dhost in ("", "0.0.0.0", "[::]"):
-            dhost = host
         U = esc(u)
 
-        def table(server, port):
+        def split(addr):
+            h, _, port = addr.rpartition(":")
+            return h.strip("[]"), port
+
+        def local(h):
+            return h.startswith("127.") or h in ("::1", "localhost")
+
+        def wild(h):
+            return h in ("", "0.0.0.0", "::")
+
+        def server(h):
+            """The name and address to give a client for a published address."""
+            if wild(h):
+                return name, ""
+            return name, h
+
+        def table(srv, port, security="None", alt=""):
+            also = f" (or <code>{esc(alt)}</code>)" if alt and alt != srv else ""
             return f"""<table>
-<tr><th>Protocol</th><td>IMAP</td></tr><tr><th>Server</th><td><code>{esc(server)}</code></td></tr>
-<tr><th>Port</th><td><code>{esc(port)}</code></td></tr><tr><th>Connection security</th><td>None</td></tr>
+<tr><th>Protocol</th><td>IMAP</td></tr><tr><th>Server</th><td><code>{esc(srv)}</code>{also}</td></tr>
+<tr><th>Port</th><td><code>{esc(port)}</code></td></tr><tr><th>Connection security</th><td>{security}</td></tr>
 <tr><th>Authentication</th><td>Normal password</td></tr><tr><th>Username</th><td><code>{U}</code></td></tr>
 <tr><th>Password</th><td>{U}'s mail password (set on the Users page)</td></tr></table>"""
-        parts = [f"""<h2>In the hub's desktop (Thunderbird over Xpra)</h2>
+        parts = []
+        if imaps:
+            h, port = split(imaps)
+            srv, alt = server(h)
+            fp = self.tls_fingerprint()
+            fpline = (f"<p>The hub's certificate is its own (self-signed), so the first time Thunderbird asks to "
+                      f"confirm a security exception: check that its SHA-256 fingerprint is</p><pre>{esc(fp)}</pre>"
+                      f"<p>then <i>Confirm Security Exception</i>.</p>") if fp else (
+                      "<p class=muted>The store has not made its certificate yet.</p>")
+            parts.append(f"""<h2>From any machine on the network</h2>{table(srv, port, 'SSL/TLS', alt)}{fpline}""")
+        else:
+            parts.append(f"""<h2>From other machines</h2><p>IMAP is not published on the network: the hub was installed
+without <code>MAILHUB_IMAPS_PUBLISH</code> (IMAP over TLS on this host's network address). Until it is, use the
+ssh login below{'' if desk else ' (not set up on this hub either)'}.</p>""")
+        parts.append(f"""<h2>In the hub's desktop (Thunderbird over Xpra)</h2>
 <p>Thunderbird: <i>Account Settings → Account Actions → Add Mail Account</i>, enter a name, any address and the
 password, then <i>Configure manually</i>:</p>{table('store', '143')}
-<p class=muted>The connection stays inside the hub's own network, so no encryption is needed.</p>"""]
+<p class=muted>The connection stays inside the hub's own network, so no encryption is needed.</p>""")
         if imap:
-            ih, _, ip = imap.rpartition(":")
-            parts.append(f"""<h2>On the hub's host ({esc(host)})</h2>{table(ih if ih not in ('0.0.0.0', '') else host, ip)}
-<p class=muted>Published at <code>{esc(imap)}</code>{' (this machine only)' if ih.startswith('127.') else ''}.</p>""")
+            h, port = split(imap)
+            if local(h):
+                parts.append(f"<h2>On {esc(host)} itself</h2>{table('localhost', port, 'None', h)}"
+                             "<p class=muted>Published on this machine only, without encryption.</p>")
+            else:
+                srv, alt = server(h)
+                parts.append(f"<h2>Without encryption</h2>{table(srv, port, 'None', alt)}"
+                             "<p class=muted>Passwords and mail cross the network in the clear: prefer the "
+                             "SSL/TLS port.</p>")
         if desk and self.app.site.signin_opts()["ssh_signin"]:
-            parts.append(f"""<h2>From another machine, with a desktop ssh key</h2>
-<p>Keep this running while the mail client is open (it also prints an admin sign-in link):</p>
-<pre>ssh -p {esc(dport)} -L 1143:store:143 signin@{esc(dhost)}</pre>
-<p>Then in the client:</p>{table('127.0.0.1', '1143')}
-<p class=muted>The mail travels inside the ssh connection; the client's own connection is only to this machine.
+            h, dport = split(desk)
+            dsrv, dalt = server(h)
+            if local(h):
+                where, dsrv, dalt = f"On {esc(host)}, through the desktop's ssh login", "localhost", ""
+            else:
+                where = "Through the desktop's ssh login"
+            alt = f" (or <code>signin@{esc(dalt)}</code>)" if dalt and dalt != dsrv else ""
+            parts.append(f"""<h2>{where}</h2>
+<p>With a desktop ssh key, keep this running while the mail client is open (it also prints an admin sign-in
+link):</p>
+<pre>ssh -p {esc(dport)} -L 1143:store:143 signin@{esc(dsrv)}</pre>{f'<p class=muted>{alt[1:]}</p>' if alt else ''}
+<p>Then in the client, on the machine that runs ssh:</p>{table('localhost', '1143')}
+<p class=muted>The mail travels inside the ssh connection, so the client's own connection needs no encryption.
 Add <code>-L 8080:admin:8080</code> to the same command for these pages too.</p>""")
-        elif not imap:
-            parts.append("<p>IMAP is not published outside the hub, and sign-in over ssh is off "
-                         "(<a href=\"/keys\">Desktop keys</a>): only the desktop's Thunderbird can read this mail.</p>")
         body = (f"<h1>Mail setup: {U}</h1><p>How to read {U}'s mail with an IMAP client such as Thunderbird.</p>"
                 + "".join(parts) +
                 "<h2>Sending</h2><p>The hub has no outgoing (SMTP) server: send through the outgoing server of one "

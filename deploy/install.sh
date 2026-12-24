@@ -33,6 +33,10 @@
 # Environment:
 #   MAILHUB_IMAP_PUBLISH   where IMAP is published (default 127.0.0.1:10143;
 #                          empty: not published)
+#   MAILHUB_IMAPS_PUBLISH  where IMAP over TLS is published for other machines,
+#                          e.g. 192.168.1.20:10993 (default empty: not
+#                          published). The store makes a self-signed
+#                          certificate for this host's name and that address.
 #   MAILHUB_ADMIN_PUBLISH  where the admin UI is published (default
 #                          127.0.0.1:10180; empty: no admin UI)
 #   MAILHUB_DESKTOP_PUBLISH  where the Thunderbird desktop's ssh is published
@@ -68,6 +72,16 @@ while [ $# -gt 0 ]; do
 done
 N=${MAILHUB_NAME:-mailhub}
 IMAP=${MAILHUB_IMAP_PUBLISH-127.0.0.1:10143}
+IMAPS=${MAILHUB_IMAPS_PUBLISH-}
+HOSTNAME_=$(hostname)
+FQDN=$(hostname -f 2>/dev/null || true)
+TLS_SAN=
+if [ -n "$IMAPS" ]; then
+  TLS_SAN="DNS:$HOSTNAME_"
+  case "$FQDN" in ""|"$HOSTNAME_"|localhost*) ;; *) TLS_SAN="$TLS_SAN,DNS:$FQDN";; esac
+  ia=${IMAPS%:*}; ia=${ia#[}; ia=${ia%]}
+  case "$ia" in ""|0.0.0.0|::) ;; *:*|[0-9]*) TLS_SAN="$TLS_SAN,IP:$ia";; *) TLS_SAN="$TLS_SAN,DNS:$ia";; esac
+fi
 ADMIN=${MAILHUB_ADMIN_PUBLISH-127.0.0.1:10180}
 IMG=localhost/mailhub-store:latest
 FIMG=localhost/mailhub-fetch:latest
@@ -164,6 +178,8 @@ Volume=$N-mail.volume:/srv/mail
 Volume=$SITE:/etc/mailhub:z
 Volume=$N-spool.volume:/var/spool/mailhub
 ${IMAP:+PublishPort=$IMAP:143}
+${IMAPS:+PublishPort=$IMAPS:993}
+${TLS_SAN:+Environment=MAILHUB_TLS_SAN=$TLS_SAN}
 $doveadm_secret
 
 [Service]
@@ -226,7 +242,9 @@ PublishPort=$ADMIN:8080
 Environment=MAILHUB_DESKTOP=$DESKTOP
 # for the Mail setup page
 Environment=MAILHUB_IMAP=$IMAP
-Environment=MAILHUB_HOST=$(hostname)
+Environment=MAILHUB_IMAPS=$IMAPS
+Environment=MAILHUB_HOST=$HOSTNAME_
+Environment=MAILHUB_FQDN=$FQDN
 Exec=admin
 
 [Service]
@@ -437,5 +455,8 @@ if [ -n "$DESKTOP" ]; then
   echo "== Thunderbird: xpra attach ssh://tb@${DESKTOP%:*}:${DESKTOP##*:}/   (keys: Desktop keys in the admin UI)"
   echo "   from another machine: xpra attach ssh://tb@${DESKTOP%:*}:${DESKTOP##*:}/ --ssh=\"ssh -J $ME@$(hostname)\""
   echo "   in Thunderbird the hub is IMAP server 'store', port 143, no encryption, your mail login"
+fi
+if [ -n "$IMAPS" ]; then
+  echo "== IMAP over TLS for other machines: $HOSTNAME_ port ${IMAPS##*:} (${IMAPS%:*}); settings: Users -> Mail setup"
 fi
 exit 0

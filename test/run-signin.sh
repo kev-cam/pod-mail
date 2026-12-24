@@ -3,7 +3,8 @@
 # one-time links made over ssh by the desktop's "signin" login (ssh_signin),
 # and both turned off and on again on the Desktop keys page. A store, the
 # admin service and the real desktop image on a private network. Everything
-# is removed afterwards (KEEP=1 leaves it running).
+# is removed afterwards (KEEP=1 leaves it running). Also the Mail setup page
+# and the store's IMAP over TLS.
 set -u
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 NET=mailhub-signin
@@ -40,10 +41,12 @@ echo "== start"
 podman network create $NET >/dev/null
 podman volume create $P-mail >/dev/null
 podman run -d --name $P-store --network $NET --network-alias store -v "$T/hub:/etc/mailhub:z" \
+  -e MAILHUB_TLS_SAN=DNS:hubhost,DNS:hubhost.example,IP:192.0.2.7 -p 127.0.0.1:10996:993 \
   -v $P-mail:/srv/mail localhost/mailhub-store:dev >/dev/null
 podman run -d --name $P-admin --network $NET --network-alias admin -v "$T/hub:/etc/mailhub:z" \
   -v "$T/keys:/etc/mailhub/desktop-keys:z" -e MAILHUB_DESKTOP=127.0.0.1:12224 \
-  -e MAILHUB_IMAP=127.0.0.1:10146 -e MAILHUB_HOST=hubhost \
+  -e MAILHUB_IMAP=127.0.0.1:10146 -e MAILHUB_HOST=hubhost -e MAILHUB_FQDN=hubhost.example \
+  -e MAILHUB_IMAPS=192.0.2.7:10996 \
   -p 127.0.0.1:10181:8080 localhost/mailhub-store:dev admin >/dev/null
 sleep 2
 podman run -d --name $P-desktop --network $NET --network-alias desktop -v "$T/keys:/etc/mailhub-ssh:ro,z" \
@@ -53,7 +56,7 @@ sleep 6
 export P T
 
 python3 - <<'PY'
-import base64, hashlib, hmac, http.client, os, re, secrets, subprocess, sys, time, urllib.parse
+import base64, hashlib, hmac, http.client, imaplib, os, re, secrets, ssl, subprocess, sys, time, urllib.parse
 P, T = os.environ["P"], os.environ["T"]
 fail = 0
 def ok(c, what):
@@ -220,9 +223,32 @@ s, d = w.req("GET", "/users")
 ok('<a href="/users/setup?user=kc">Mail setup</a>' in d, "Users has a Mail setup link per user")
 s, d = w.req("GET", "/users/setup?user=kc")
 ok(s == 200 and "<code>store</code>" in d and "<code>143</code>" in d and "<code>kc</code>" in d
-   and "On the hub's host (hubhost)" in d and "<code>10146</code>" in d
-   and "ssh -p 12224 -L 1143:store:143 signin@127.0.0.1" in d and "no outgoing (SMTP) server" in d,
+   and "On hubhost itself" in d and "<code>10146</code>" in d
+   and "ssh -p 12224 -L 1143:store:143 signin@localhost" in d and "no outgoing (SMTP) server" in d,
    "Mail setup: desktop, host and ssh-tunnel settings")
+net = re.search(r"From any machine on the network</h2>(.*?)<h2>", d, re.S)
+net = net.group(1) if net else ""
+ok("<code>hubhost.example</code>" in net and "<code>192.0.2.7</code>" in net and "<code>10996</code>" in net
+   and "SSL/TLS" in net and "127.0.0.1" not in net and "localhost" not in net,
+   "Mail setup: the network section gives the host's name and address, not localhost")
+ctx = ssl.create_default_context(); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
+try:
+    m = imaplib.IMAP4_SSL("127.0.0.1", 10996, ssl_context=ctx, timeout=10)
+    der = m.sock.getpeercert(True)
+    m.login("kc", os.environ["ADMIN_PW"]); m.select("INBOX"); m.logout()
+    tls_ok = True
+except Exception as e:
+    print("   ", e); tls_ok, der = False, b""
+ok(tls_ok, "the store's IMAP over TLS signs in")
+fp = hashlib.sha256(der).hexdigest().upper()
+fp = ":".join(fp[i:i + 2] for i in range(0, len(fp), 2))
+ok(der and fp in net, "Mail setup shows the fingerprint of the certificate the store serves")
+pem = open(f"{T}/hub/tls/cert.pem").read()
+txt = subprocess.run(["openssl", "x509", "-noout", "-ext", "subjectAltName"], input=pem,
+                     capture_output=True, text=True).stdout
+ok("DNS:hubhost" in txt and "DNS:hubhost.example" in txt and "IP Address:192.0.2.7" in txt,
+   "the certificate names the host and its address")
+ok(oct(os.stat(f"{T}/hub/tls/key.pem").st_mode & 0o777) == "0o600", "the certificate's key is private")
 s, d = w.req("GET", "/users/setup?user=nobody")
 ok("no such user" in d, "Mail setup for an unknown user is refused")
 s, d = w.req("GET", "/keys")

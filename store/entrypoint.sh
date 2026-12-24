@@ -51,6 +51,34 @@ EOF
 else
   rm -f /run/mailhub/doveadm.conf
 fi
+# IMAP over TLS for the network: a self-signed certificate kept in the site
+# (SITE/tls), made again when the host's names change.
+if [ -n "${MAILHUB_TLS_SAN:-}" ]; then
+  t=/etc/mailhub/tls
+  mkdir -p "$t"
+  if [ ! -s "$t/cert.pem" ] || [ ! -s "$t/key.pem" ] || [ "$(cat "$t/san" 2>/dev/null)" != "$MAILHUB_TLS_SAN" ]; then
+    cn=${MAILHUB_TLS_SAN%%,*}; cn=${cn#*:}
+    (umask 077; openssl req -x509 -newkey rsa:3072 -sha256 -days 3650 -nodes \
+      -keyout "$t/key.pem" -out "$t/cert.pem" -subj "/CN=$cn/O=pod-mail hub" \
+      -addext "subjectAltName=$MAILHUB_TLS_SAN" 2>/dev/null)
+    chmod 644 "$t/cert.pem"
+    printf '%s\n' "$MAILHUB_TLS_SAN" > "$t/san"
+    echo "mailhub-store: new TLS certificate for $MAILHUB_TLS_SAN"
+  fi
+  cat > /run/mailhub/tls.conf <<EOF
+ssl = yes
+ssl_server_cert_file = $t/cert.pem
+ssl_server_key_file = $t/key.pem
+service imap-login {
+  inet_listener imaps {
+    port = 993
+    ssl = yes
+  }
+}
+EOF
+else
+  echo 'ssl = no' > /run/mailhub/tls.conf
+fi
 doveconf -n >/dev/null
 # The users' Thunderbird filters (SITE/rules/USER.dat) on their new mail,
 # and the agent's side of it (SITE/agent/USER.json). The spool is shared

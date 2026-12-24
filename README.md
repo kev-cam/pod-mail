@@ -39,8 +39,12 @@ SimGuru email agent and for other mail-driven tools.
 - `agent/<user>.json`: the user's mail-agent settings (admin UI: **Agent**);
   `rules/<user>.agent.json` the rules the agent added.
 
-IMAP is plain text for now and must stay on the private network; TLS comes
-with the front door in step 3.
+Plain IMAP (143) stays inside the hub's pod network and on 127.0.0.1. For
+other machines, `MAILHUB_IMAPS_PUBLISH` (e.g. `192.168.1.20:10993`) publishes
+IMAP over TLS on the host's network address: the store makes a self-signed
+certificate for the host's name and that address (`SITE/tls/`, again when
+they change), and *Users → Mail setup* gives the server by name and address
+with the certificate's fingerprint to check when Thunderbird asks.
 
 **Thunderbird filters on the hub** (`store/mailhub_rules.py`, run by the
 store as `mailhub-rules serve`). Filters are edited where they always were,
@@ -405,8 +409,9 @@ from anywhere with an Xpra client over ssh:
     made it, and stops working when that key is removed.
   The same login also forwards to the hub's IMAP (`-L 1143:store:143`), so
   a mail client on another machine reads the hub with a desktop key and
-  its mail password; *Users → Mail setup* gives each user's settings (in
-  the desktop, on the host, and through that tunnel).
+  its mail password; *Users → Mail setup* gives each user's settings (over
+  the network with TLS, in the desktop, on the host, and through that
+  tunnel).
   The *Desktop keys* page lists the keys by their comment (who they are),
   with each one's last sign-in by link, and the `ssh` command for this hub.
 - sshd's per-source penalties are off: behind rootless Podman's port
@@ -441,7 +446,8 @@ when SITE_DIR has a `peers.toml`. A missing `users` file, `accounts.d/` and
 `admin.toml` are created empty. It refuses to install when a secret named in
 `peers.toml` or `fetch.toml` is missing or a config does not validate, and it
 never reads a secret. IMAP is published on 127.0.0.1:10143
-(`MAILHUB_IMAP_PUBLISH`), the admin interface on 127.0.0.1:10180
+(`MAILHUB_IMAP_PUBLISH`), IMAP over TLS only where `MAILHUB_IMAPS_PUBLISH`
+says, the admin interface on 127.0.0.1:10180
 (`MAILHUB_ADMIN_PUBLISH`; empty for none), and `mailhub-desktop` on
 127.0.0.1:2222 (`MAILHUB_DESKTOP_PUBLISH`; empty for none), with your own
 public keys copied into its key list (`MAILHUB_LOCAL_KEYS`). Stop everything with

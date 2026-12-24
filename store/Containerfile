@@ -5,7 +5,7 @@
 FROM docker.io/library/debian:trixie-slim
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      dovecot-imapd dovecot-lmtpd dovecot-sieve dovecot-managesieved ca-certificates python3 tzdata \
+      dovecot-imapd dovecot-lmtpd dovecot-sieve dovecot-managesieved ca-certificates openssl python3 tzdata \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd -g 5000 vmail \
  && useradd -u 5000 -g vmail -d /srv/mail -s /usr/sbin/nologin vmail
@@ -17,6 +17,6 @@ COPY mailhub_rules.py /usr/local/bin/mailhub-rules
 RUN chmod 755 /usr/local/bin/mailhub-store /usr/local/bin/mailhub-peersync /usr/local/bin/mailhub-admin \
       /usr/local/bin/mailhub-rules
 # 12345 = doveadm (peer sync), only when a doveadm password secret is mounted
-EXPOSE 24 143 4190 12345
+EXPOSE 24 143 993 4190 12345
 VOLUME ["/srv/mail"]
 ENTRYPOINT ["/usr/local/bin/mailhub-store"]
