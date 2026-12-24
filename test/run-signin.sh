@@ -43,6 +43,7 @@ podman run -d --name $P-store --network $NET --network-alias store -v "$T/hub:/e
   -v $P-mail:/srv/mail localhost/mailhub-store:dev >/dev/null
 podman run -d --name $P-admin --network $NET --network-alias admin -v "$T/hub:/etc/mailhub:z" \
   -v "$T/keys:/etc/mailhub/desktop-keys:z" -e MAILHUB_DESKTOP=127.0.0.1:12224 \
+  -e MAILHUB_IMAP=127.0.0.1:10146 -e MAILHUB_HOST=hubhost \
   -p 127.0.0.1:10181:8080 localhost/mailhub-store:dev admin >/dev/null
 sleep 2
 podman run -d --name $P-desktop --network $NET --network-alias desktop -v "$T/keys:/etc/mailhub-ssh:ro,z" \
@@ -165,14 +166,21 @@ stop(p)
 p, text, link = signin(cmd=("id",))
 ok("Admin sign-in" in text and "uid=" not in text, "signin runs only the link maker, whatever the command")
 stop(p)
+def banner(port):
+    try:
+        c = __import__("socket").create_connection(("127.0.0.1", port), timeout=3)
+        c.settimeout(3)
+        got = c.recv(100); c.close()
+        return got
+    except OSError:
+        return b""
 p, text, _ = signin(fwd="18083:store:143")
 time.sleep(1)
-try:
-    c = __import__("socket").create_connection(("127.0.0.1", 18083), timeout=3)
-    got = c.recv(100); c.close()
-except OSError:
-    got = b""
-ok(b"OK" not in got, "signin forwards to the admin pages only")
+ok(banner(18083).startswith(b"* OK"), "signin forwards to the hub's IMAP (for a mail client)")
+stop(p)
+p, text, _ = signin(fwd="18084:desktop:22")
+time.sleep(1)
+ok(b"SSH" not in banner(18084), "signin forwards nowhere else")
 stop(p)
 p = subprocess.Popen(SSH + ["-i", f"{T}/key", "-N", "-L", "18082:admin:8080", "tb@127.0.0.1"],
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -208,6 +216,15 @@ ok(s == 303, "a good link works from the hub's host too")
 # --- the Desktop keys page: known users and the switches
 w = Web()
 s, d = w.req("POST", "/login", {"user": "kc", "password": os.environ["ADMIN_PW"]})
+s, d = w.req("GET", "/users")
+ok('<a href="/users/setup?user=kc">Mail setup</a>' in d, "Users has a Mail setup link per user")
+s, d = w.req("GET", "/users/setup?user=kc")
+ok(s == 200 and "<code>store</code>" in d and "<code>143</code>" in d and "<code>kc</code>" in d
+   and "On the hub's host (hubhost)" in d and "<code>10146</code>" in d
+   and "ssh -p 12224 -L 1143:store:143 signin@127.0.0.1" in d and "no outgoing (SMTP) server" in d,
+   "Mail setup: desktop, host and ssh-tunnel settings")
+s, d = w.req("GET", "/users/setup?user=nobody")
+ok("no such user" in d, "Mail setup for an unknown user is refused")
 s, d = w.req("GET", "/keys")
 row = re.search(r"<tr><td>test-key@laptop</td>.*?</tr>", d, re.S)
 ok(row and re.search(r"\d{4}-\d\d-\d\d \d\d:\d\d", row.group(0)), "Desktop keys lists the key's user and its last sign-in")

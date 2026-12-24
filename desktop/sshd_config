@@ -29,11 +29,12 @@ Subsystem sftp internal-sftp
 PerSourcePenalties no
 
 # signin (the same desktop keys, while the admin's ssh_signin is on): prints a
-# one-time admin sign-in link, and forwards to the admin pages only.
+# one-time admin sign-in link, and forwards to the admin pages and the hub's
+# IMAP only (which still asks for the mail user's password).
 Match User signin
     ForceCommand /usr/local/bin/mailhub-signin
     ExposeAuthInfo yes
     AllowTcpForwarding local
-    PermitOpen admin:8080
+    PermitOpen admin:8080 store:143
     PermitTTY no
     X11Forwarding no

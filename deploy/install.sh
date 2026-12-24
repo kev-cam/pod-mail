@@ -224,6 +224,9 @@ Volume=$N-spool.volume:/var/spool/mailhub
 ${DESKTOP:+Volume=$N-desktop-home.volume:/var/lib/mailhub/desktop-home:ro}
 PublishPort=$ADMIN:8080
 Environment=MAILHUB_DESKTOP=$DESKTOP
+# for the Mail setup page
+Environment=MAILHUB_IMAP=$IMAP
+Environment=MAILHUB_HOST=$(hostname)
 Exec=admin
 
 [Service]

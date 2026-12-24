@@ -403,6 +403,10 @@ from anywhere with an Xpra client over ssh:
     key that signs the links is in `SITE/setup/ssh-link.key`, which in the
     desktop only `signin` can read, not `tb`. The link names the key that
     made it, and stops working when that key is removed.
+  The same login also forwards to the hub's IMAP (`-L 1143:store:143`), so
+  a mail client on another machine reads the hub with a desktop key and
+  its mail password; *Users → Mail setup* gives each user's settings (in
+  the desktop, on the host, and through that tunnel).
   The *Desktop keys* page lists the keys by their comment (who they are),
   with each one's last sign-in by link, and the `ssh` command for this hub.
 - sshd's per-source penalties are off: behind rootless Podman's port

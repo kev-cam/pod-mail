@@ -1426,6 +1426,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.redirect("/users")
         if path == "/users":
             return self.users_page(sess)
+        if path == "/users/setup":
+            return self.mail_setup_page(sess)
         if path == "/accounts":
             return self.accounts_page(sess)
         if path == "/accounts/edit":
@@ -1649,7 +1651,7 @@ a mail user (a mail login, never a system account), and signs in here with this 
         for u in site.users():
             badge = " <span class=muted>(admin)</span>" if u in admins else ""
             accts = ", ".join(esc(x) for x in delivers.get(u, [])) or '<span class=muted>none</span>'
-            rows += f"""<tr><td><b>{esc(u)}</b>{badge}</td><td>{accts}</td><td>
+            rows += f"""<tr><td><b>{esc(u)}</b>{badge}<br><a href="/users/setup?{urllib.parse.urlencode({'user': u})}">Mail setup</a></td><td>{accts}</td><td>
 <form method=post action="/users/passwd" class=inline><input type=hidden name=csrf value="{csrf}">
 <input type=hidden name=user value="{esc(u)}"><input type=password name=password placeholder="new password" autocomplete=new-password>
 <input type=password name=password2 placeholder="again" autocomplete=new-password> <button>Set password</button></form>
@@ -1666,6 +1668,50 @@ a mail user (a mail login, never a system account), and signs in here with this 
 <label><span>Again</span><input type=password name=password2 autocomplete=new-password required></label>
 <button>Add user</button></fieldset></form>"""
         self.page("Users", body, sess, "/users", self.msg_from_query())
+
+    def mail_setup_page(self, sess):
+        """How to read a mail user's mail with an IMAP client: in the desktop,
+        on the hub's host, and from elsewhere through the signin ssh login."""
+        u = self.query().get("user", "")
+        if u not in self.app.site.users():
+            return self.flash("/users", "err", "no such user")
+        imap = os.environ.get("MAILHUB_IMAP", "")
+        host = os.environ.get("MAILHUB_HOST", "") or "HOST"
+        desk = os.environ.get("MAILHUB_DESKTOP", "")
+        dhost, _, dport = desk.rpartition(":")
+        if dhost in ("", "0.0.0.0", "[::]"):
+            dhost = host
+        U = esc(u)
+
+        def table(server, port):
+            return f"""<table>
+<tr><th>Protocol</th><td>IMAP</td></tr><tr><th>Server</th><td><code>{esc(server)}</code></td></tr>
+<tr><th>Port</th><td><code>{esc(port)}</code></td></tr><tr><th>Connection security</th><td>None</td></tr>
+<tr><th>Authentication</th><td>Normal password</td></tr><tr><th>Username</th><td><code>{U}</code></td></tr>
+<tr><th>Password</th><td>{U}'s mail password (set on the Users page)</td></tr></table>"""
+        parts = [f"""<h2>In the hub's desktop (Thunderbird over Xpra)</h2>
+<p>Thunderbird: <i>Account Settings → Account Actions → Add Mail Account</i>, enter a name, any address and the
+password, then <i>Configure manually</i>:</p>{table('store', '143')}
+<p class=muted>The connection stays inside the hub's own network, so no encryption is needed.</p>"""]
+        if imap:
+            ih, _, ip = imap.rpartition(":")
+            parts.append(f"""<h2>On the hub's host ({esc(host)})</h2>{table(ih if ih not in ('0.0.0.0', '') else host, ip)}
+<p class=muted>Published at <code>{esc(imap)}</code>{' (this machine only)' if ih.startswith('127.') else ''}.</p>""")
+        if desk and self.app.site.signin_opts()["ssh_signin"]:
+            parts.append(f"""<h2>From another machine, with a desktop ssh key</h2>
+<p>Keep this running while the mail client is open (it also prints an admin sign-in link):</p>
+<pre>ssh -p {esc(dport)} -L 1143:store:143 signin@{esc(dhost)}</pre>
+<p>Then in the client:</p>{table('127.0.0.1', '1143')}
+<p class=muted>The mail travels inside the ssh connection; the client's own connection is only to this machine.
+Add <code>-L 8080:admin:8080</code> to the same command for these pages too.</p>""")
+        elif not imap:
+            parts.append("<p>IMAP is not published outside the hub, and sign-in over ssh is off "
+                         "(<a href=\"/keys\">Desktop keys</a>): only the desktop's Thunderbird can read this mail.</p>")
+        body = (f"<h1>Mail setup: {U}</h1><p>How to read {U}'s mail with an IMAP client such as Thunderbird.</p>"
+                + "".join(parts) +
+                "<h2>Sending</h2><p>The hub has no outgoing (SMTP) server: send through the outgoing server of one "
+                "of your outside accounts.</p><p><a href=\"/users\">Back to Users</a></p>")
+        self.page(f"Mail setup: {u}", body, sess, "/users")
 
     def _checked_password(self, f):
         pw = f.get("password", "")
