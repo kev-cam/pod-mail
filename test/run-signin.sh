@@ -249,6 +249,9 @@ txt = subprocess.run(["openssl", "x509", "-noout", "-ext", "subjectAltName"], in
 ok("DNS:hubhost" in txt and "DNS:hubhost.example" in txt and "IP Address:192.0.2.7" in txt,
    "the certificate names the host and its address")
 ok(oct(os.stat(f"{T}/hub/tls/key.pem").st_mode & 0o777) == "0o600", "the certificate's key is private")
+nb = subprocess.run(["openssl", "x509", "-noout", "-startdate"], input=pem, capture_output=True, text=True).stdout
+nb = time.mktime(time.strptime(nb.strip().split("=", 1)[1], "%b %d %H:%M:%S %Y GMT")) - time.timezone
+ok(time.time() - nb > 20 * 3600, "the certificate is valid from a day back (clients' clocks may be behind)")
 s, d = w.req("GET", "/users/setup?user=nobody")
 ok("no such user" in d, "Mail setup for an unknown user is refused")
 s, d = w.req("GET", "/keys")

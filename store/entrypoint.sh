@@ -56,13 +56,16 @@ fi
 if [ -n "${MAILHUB_TLS_SAN:-}" ]; then
   t=/etc/mailhub/tls
   mkdir -p "$t"
-  if [ ! -s "$t/cert.pem" ] || [ ! -s "$t/key.pem" ] || [ "$(cat "$t/san" 2>/dev/null)" != "$MAILHUB_TLS_SAN" ]; then
+  # (san holds what the certificate was made for; "2" = valid from a day
+  # back, for clients whose clocks are behind the host's)
+  if [ ! -s "$t/cert.pem" ] || [ ! -s "$t/key.pem" ] || [ "$(cat "$t/san" 2>/dev/null)" != "2 $MAILHUB_TLS_SAN" ]; then
     cn=${MAILHUB_TLS_SAN%%,*}; cn=${cn#*:}
-    (umask 077; openssl req -x509 -newkey rsa:3072 -sha256 -days 3650 -nodes \
+    nb=$(date -u -d @$(($(date +%s) - 86400)) +%Y%m%d%H%M%SZ)
+    (umask 077; openssl req -x509 -newkey rsa:3072 -sha256 -not_before "$nb" -days 3650 -nodes \
       -keyout "$t/key.pem" -out "$t/cert.pem" -subj "/CN=$cn/O=pod-mail hub" \
       -addext "subjectAltName=$MAILHUB_TLS_SAN" 2>/dev/null)
     chmod 644 "$t/cert.pem"
-    printf '%s\n' "$MAILHUB_TLS_SAN" > "$t/san"
+    printf '2 %s\n' "$MAILHUB_TLS_SAN" > "$t/san"
     echo "mailhub-store: new TLS certificate for $MAILHUB_TLS_SAN"
   fi
   cat > /run/mailhub/tls.conf <<EOF
