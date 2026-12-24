@@ -219,18 +219,36 @@ def site_for(from_addr, all_sites):
 
 
 class Links(html.parser.HTMLParser):
+    """The links of an HTML part: [(href, the link's text)]."""
+
     def __init__(self):
         super().__init__()
         self.hrefs = []
+        self.open = None                  # [href, [text]] of the <a> being read
 
     def handle_starttag(self, tag, attrs):
         if tag == "a":
+            self.close()
             for k, v in attrs:
                 if k == "href" and v:
-                    self.hrefs.append(v.strip())
+                    self.open = [v.strip(), []]
+
+    def handle_data(self, data):
+        if self.open:
+            self.open[1].append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "a":
+            self.close()
+
+    def close(self):
+        if self.open:
+            self.hrefs.append((self.open[0], re.sub(r"\s+", " ", "".join(self.open[1])).strip()))
+            self.open = None
 
 
 def message_links(msg):
+    """[(href, text)]: the links of a message, with each one's text (plain-text parts: "")."""
     out = []
     for part in msg.walk():
         ct = part.get_content_type()
@@ -244,11 +262,12 @@ def message_links(msg):
             p = Links()
             try:
                 p.feed(body)
+                p.close()
             except Exception:
                 pass
             out += p.hrefs
         else:
-            out += re.findall(r"https?://[^\s<>\"')\]]+", body)
+            out += [(h, "") for h in re.findall(r"https?://[^\s<>\"')\]]+", body)]
     return out
 
 
@@ -266,18 +285,24 @@ def clean_link(site, h):
 
 
 def page_kind_ok(site, url):
-    """Did opening a link end on a page of a kind the site reads (not, say, the home feed)?"""
-    return not url or bool(re.search(site["links"], clean_link(site, url)))
+    """Did opening a link end on a page of a kind the site reads (not, say, the home feed)?
+    The site's "pages" says which, for links that are redirects (Facebook's /nd/); else "links"."""
+    return not url or bool(re.search(site.get("pages") or site["links"], clean_link(site, url)))
 
 
 def links_for(msg, site):
-    """The site's links in the message, the first few, one per page (query left off when comparing)."""
+    """The site's links in the message, the first few, one per page (query left off when comparing).
+    With "link_text", only links whose text matches (a site whose links all go through one redirect
+    address, told apart by their text: "View profile")."""
     seen, out = set(), []
-    for h in message_links(msg):
+    want = site.get("link_text")
+    for h, label in message_links(msg):
         h = clean_link(site, h.replace("&amp;", "&"))
         if not re.search(site["links"], h):
             continue
-        key = link_key(h)
+        if want and not re.search(want, label, re.I):
+            continue
+        key = link_key(h) if not want else h
         if key in seen:
             continue
         seen.add(key)
@@ -615,13 +640,14 @@ class Expander:
                 log(f"{job['id']}: {name}: {url[:120]} led to {r['url'][:120]}: not read")
                 continue
             if "result" in r:
-                sections.append(dict(clean_result(r["result"]), url=r["url"], actions=actions_for(site, r["url"])))
+                sections.append(dict(clean_result(r["result"]), url=clean_link(site, r["url"]),
+                                     actions=actions_for(site, r["url"])))
                 self.follow(site, r["result"], links, seen)
                 continue
             log(f"{job['id']}: {name} script ({origin}) on {url}: {r['error']}")
             fixed = self.rewrite(name, site, script, r, ctx, job)
             if fixed:
-                sections.append(dict(fixed[0], url=r["url"], actions=actions_for(site, r["url"])))
+                sections.append(dict(fixed[0], url=clean_link(site, r["url"]), actions=actions_for(site, r["url"])))
                 self.follow(site, fixed[1], links, seen)
             else:
                 errors.append(r["error"])

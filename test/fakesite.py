@@ -9,6 +9,7 @@
 #             is appended to FAKE/posted.jsonl and shown on the page
 import http.server
 import json
+import urllib.parse
 import os
 
 FAKE = os.environ.get("FAKE", "/fake")
@@ -68,6 +69,18 @@ class H(http.server.BaseHTTPRequestHandler):
             self.send_header("Location", "/home")
             self.end_headers()
             return
+        if path == "/nd/":
+            # as Facebook: every link of a notification is this redirect; where it ends depends on the query
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            self.send_response(302)
+            self.send_header("Location", "/u/huimin.z?ref=notif&trk=1" if q.get("t") == ["p"] else "/home")
+            self.end_headers()
+            return
+        if path == "/u/huimin.z":
+            return self.page('<div role="banner">Friends</div><div role="main"><h1>Huimin Zhang</h1>'
+                             '<div><span>Intro</span><ul><li>Lives in San Diego, California</li>'
+                             '<li>Studied at Example University</li><li>12 mutual friends</li></ul></div>'
+                             '<div>Posts</div><div>Nothing to see here</div></div>', "Huimin Zhang | Friends")
         if path == "/home":
             return self.page(f'<main><article class="p5"><span class="author">Someone Else</span><div class="p5-text">'
                              f'{LONG} (the feed)</div></article></main>', "Feed | Chat")

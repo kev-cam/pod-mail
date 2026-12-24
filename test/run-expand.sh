@@ -10,7 +10,9 @@
 # and Agent-draft goes to the agent once expanded (a message thread sharing a
 # post: the post is opened too), whose comment on the post waits for approval
 # and, approved, is posted by the desktop's browser. Everything is removed
-# afterwards (KEEP=1 leaves it running).
+# afterwards (KEEP=1 leaves it running). A friend suggestion whose links all
+# go through one redirect (as Facebook's) is expanded from its "View profile"
+# link, with the built-in Facebook script, to the person's own page.
 set -u
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 NET=mailhub-expand
@@ -54,6 +56,12 @@ type="17"
 action="AddTag"
 actionValue="expand"
 condition="AND (from,contains,chat.test)"
+name="Friends: expand"
+enabled="yes"
+type="17"
+action="AddTag"
+actionValue="expand"
+condition="AND (from,contains,friends.test)"
 name="Chat: agent"
 enabled="yes"
 type="17"
@@ -91,6 +99,16 @@ async (ctx) => {
           comments: $$(".c-item").map(c => ({author: "", text: text(c)}))};
 }
 EOF
+# the built-in Facebook site, pointed at the made-up site
+python3 - "$HERE/desktop/expand/facebook.json" "$T/fake/sites/friends.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+d.update({"label": "Friends", "from": "^suggest@friends\\.test$", "links": "^http://127\\.0\\.0\\.1:8099/nd/",
+          "pages": "^http://127\\.0\\.0\\.1:8099/u/[A-Za-z0-9.]+$",
+          "clean": [["^(http://127\\.0\\.0\\.1:8099/(?!nd/)[^?#]*)[?#].*$", "\\1"]]})
+json.dump(d, open(sys.argv[2], "w"))
+PY
+cp "$HERE/desktop/expand/facebook.js" "$T/fake/sites/friends.js"
 cat > "$T/fake/sites/test.json" <<'EOF'
 {"label": "Social", "from": "@social\\.test$", "links": "^http://127\\.0\\.0\\.1:8099/post/",
  "signed_out": "/login", "sign_in": "http://127.0.0.1:8099/login", "max_links": 3, "min_text": 40}
@@ -277,6 +295,27 @@ wait_for 90 logged "not expanded: the link led to http://127.0.0.1:8099/home, no
 ! grep -q "(the feed)" "$T/fake/last-prompt" && ok "(and the agent is not shown it)" || bad "the feed reached the agent"
 ! grep -q "again: " "$T"/hub/rules/*.log && ok "the filters running again (every 3 s here) expanded nothing twice, asked the agent nothing twice" \
   || bad "again: $(grep -h 'again: ' "$T"/hub/rules/*.log | head -3)"
+# 7: a friend suggestion: its "View profile" redirect, among others to the same address, ends on the profile
+sx python3 -c '
+import smtplib
+nd = "http://127.0.0.1:8099/nd/?aref=17&amp;mid=x"
+msg = ("From: \"Friend Suggestions\" <suggest@friends.test>\r\nTo: sg@example.com\r\nSubject: Huimin Zhang: Suggested for you\r\n"
+       "Message-ID: <f1@friends.test>\r\nDate: Mon, 21 Dec 2026 11:10:00 +0000\r\nMIME-Version: 1.0\r\n"
+       "Content-Type: text/html; charset=utf-8\r\n\r\n"
+       f"<a href=\"{nd}&amp;t=logo\"><img alt=\"\"></a><p>Add the people you know.</p>"
+       f"<a href=\"{nd}&amp;t=n\">Huimin Zhang</a> San Diego"
+       f"<a href=\"{nd}&amp;t=p\">View&nbsp;profile</a> <a href=\"{nd}&amp;t=f\">Find&nbsp;more&nbsp;friends</a>\r\n")
+with smtplib.LMTP("127.0.0.1", 24) as c:
+    c.sendmail("a@x.com", ["sg"], msg)'
+fhas() { body_of "<f1@friends.test>" | grep -q -- "$1"; }
+wait_for 90 fhas "Lives in San Diego, California" \
+  && ok "a friend suggestion is expanded from its View profile link: the person's page is read" \
+  || bad "friend: $(tail -3 "$T/hub/rules/sg.log") $(podman logs $P-desktop 2>&1 | grep -i expand | tail -3)"
+b=$(body_of "<f1@friends.test>")
+echo "$b" | grep -q "12 mutual friends" && echo "$b" | grep -q "Studied at Example University" \
+  && ! echo "$b" | grep -q "Nothing to see here" && ok "(its intro and mutual friends, not the rest of the page)" || bad "intro: $b"
+echo "$b" | grep -q 'href="http://127.0.0.1:8099/u/huimin.z"' && ! echo "$b" | grep -q "u/huimin.z?ref" \
+  && ok "the person's own page is linked, without the tracking" || bad "link: $b"
 
 [ $fail = 0 ] && echo "ALL PASS" || { echo "SOME FAILED"; podman logs $P-store 2>&1 | grep -i expand | tail -10; podman logs $P-desktop 2>&1 | grep -i -e expand -e chrom | tail -15; }
 exit $fail

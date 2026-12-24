@@ -1,0 +1,13 @@
+{
+ "label": "Facebook",
+ "from": "^friendsuggestion@facebookmail\\.com$",
+ "links": "^https://(www\\.)?facebook\\.com/nd/",
+ "link_text": "^(view|see) profile$",
+ "pages": "^https://(www\\.|m\\.)?facebook\\.com/(profile\\.php\\?id=\\d+|people/[^/]+/\\d+|(?!(home|login|nd|friends|checkpoint|recover|watch|groups|marketplace|notifications|settings|messages|gaming|events|pages|search|stories|reel|photo|r)(\\.php)?(/|$|\\?))[A-Za-z0-9.]+/?$)",
+ "clean": [["^(https://(www\\.)?facebook\\.com/profile\\.php\\?id=\\d+).*$", "\\1"],
+           ["^(https://(www\\.)?facebook\\.com/(?!nd/|profile\\.php)[^?#]*)[?#].*$", "\\1"]],
+ "signed_out": "facebook\\.com/(login|checkpoint|recover|two_step_verification|r\\.php)",
+ "sign_in": "https://www.facebook.com/login",
+ "max_links": 1,
+ "min_text": 40
+}

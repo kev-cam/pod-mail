@@ -1739,9 +1739,9 @@ def expanded_parts(res):
                            f"<span style='white-space:pre-wrap'>{html.escape(c.get('text', ''))}</span></li>")
             out.append("</ul>")
         url = sec.get("url", "")
-        if url.startswith("https://"):
-            plain.append(f"({url})")
-            out.append(f"<p><a href=\"{html.escape(url, quote=True)}\">Open it on the site</a></p>")
+        if url.startswith(("https://", "http://")):
+            plain.append(f"On the site: {url}")
+            out.append(f"<p>On the site: <a href=\"{html.escape(url, quote=True)}\">{html.escape(url)}</a></p>")
         plain.append("")
     note = "Expanded by the mail hub from the link in this message; the message as sent is attached."
     plain.append(note)
