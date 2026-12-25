@@ -42,7 +42,7 @@ RUN curl -fsSL -o /filtaquilla.xpi "$FILTAQUILLA_URL" \
 FROM docker.io/library/debian:trixie-slim AS tightvnc
 ARG TIGHTVNC=yes
 ARG TIGHTVNC_REPO=https://github.com/kev-cam/TightVNC
-ARG TIGHTVNC_REF=4e3a4b5c80b4a23aeacbcc344a7a5a6f9a673bba
+ARG TIGHTVNC_REF=f3d39247a4fe5fdb52653ab7379ecfbe78bd180b
 RUN mkdir -p /out \
  && if [ "$TIGHTVNC" = yes ]; then \
       apt-get update \

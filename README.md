@@ -413,7 +413,7 @@ from anywhere with an Xpra client over ssh:
 
 - The session runs in our TightVNC
   ([kev-cam/TightVNC](https://github.com/kev-cam/TightVNC), built into the
-  image at a pinned commit): `Xtightvnc :100 -xpra`, one X server two ways, with XFIXES and RENDER (anti-aliased text, alpha).
+  image at a pinned commit): `Xtightvnc :100 -xpra`, one X server two ways, with XFIXES, RENDER (anti-aliased text, alpha), DAMAGE and Composite (a compositing manager runs on it).
   Xpra clients (the stock one, or xpra-tools' `xpra-view`) attach to it as
   above and are shown its windows one by one; a VNC viewer is shown the
   whole desktop through an ssh tunnel to its VNC port, which listens in the
