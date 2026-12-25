@@ -42,7 +42,7 @@ RUN curl -fsSL -o /filtaquilla.xpi "$FILTAQUILLA_URL" \
 FROM docker.io/library/debian:trixie-slim AS tightvnc
 ARG TIGHTVNC=yes
 ARG TIGHTVNC_REPO=https://github.com/kev-cam/TightVNC
-ARG TIGHTVNC_REF=f3d39247a4fe5fdb52653ab7379ecfbe78bd180b
+ARG TIGHTVNC_REF=3c9e8c7d7772c595c21ea29871471566ab6ab603
 RUN mkdir -p /out \
  && if [ "$TIGHTVNC" = yes ]; then \
       apt-get update \
@@ -69,7 +69,7 @@ RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       xpra-server xpra-x11 xpra-codecs xpra-client thunderbird firefox-esr xdg-utils openssh-server xvfb \
       fonts-dejavu-core fonts-liberation2 xauth procps dbus-x11 python3-xdg socat xterm \
-      chromium python3-websocket libjpeg62-turbo libpixman-1-0 x11-utils xfonts-base \
+      chromium python3-websocket libjpeg62-turbo libpixman-1-0 x11-utils x11-xkb-utils xkb-data xfonts-base \
  && apt-get purge -y wget && apt-get autoremove -y \
  && rm -rf /var/lib/apt/lists/* \
  && useradd -u 1000 -m -d /home/tb -s /bin/bash tb \
