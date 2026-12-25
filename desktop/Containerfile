@@ -42,12 +42,12 @@ RUN curl -fsSL -o /filtaquilla.xpi "$FILTAQUILLA_URL" \
 FROM docker.io/library/debian:trixie-slim AS tightvnc
 ARG TIGHTVNC=yes
 ARG TIGHTVNC_REPO=https://github.com/kev-cam/TightVNC
-ARG TIGHTVNC_REF=7c076bedc25df5f929dd758caa84133675c30e75
+ARG TIGHTVNC_REF=21a38f4a5bf6b730aa239d31b17e819f95b18bf9
 RUN mkdir -p /out \
  && if [ "$TIGHTVNC" = yes ]; then \
       apt-get update \
       && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-           gcc make libc6-dev libjpeg-dev zlib1g-dev git ca-certificates \
+           gcc make libc6-dev libjpeg-dev zlib1g-dev libpixman-1-dev pkg-config git ca-certificates \
       && rm -rf /var/lib/apt/lists/* \
       && { ( git clone -q "$TIGHTVNC_REPO" /src/tightvnc && cd /src/tightvnc && git checkout -q "$TIGHTVNC_REF" \
              && cd vnc_unixsrc && make server && make install PREFIX=/usr/local DESTDIR=/out \
@@ -69,7 +69,7 @@ RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       xpra-server xpra-x11 xpra-codecs xpra-client thunderbird firefox-esr xdg-utils openssh-server xvfb \
       fonts-dejavu-core fonts-liberation2 xauth procps dbus-x11 python3-xdg socat xterm \
-      chromium python3-websocket libjpeg62-turbo x11-utils xfonts-base \
+      chromium python3-websocket libjpeg62-turbo libpixman-1-0 x11-utils xfonts-base \
  && apt-get purge -y wget && apt-get autoremove -y \
  && rm -rf /var/lib/apt/lists/* \
  && useradd -u 1000 -m -d /home/tb -s /bin/bash tb \
