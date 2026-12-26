@@ -67,6 +67,13 @@ restored from a backup, or a mirror of another hub
 - `MAILHUB_BACKUP_DIRS`: directories on this machine (a second disk, a
   network share) that backups may be kept in, colon-separated (default
   none); see [backup.md](backup.md).
+- `MAILHUB_VAULT_PUBLISH`: where the vault, which keeps other hubs' backups
+  and makes this hub a mirror of one, is published for them (default:
+  `MAILHUB_IMAPS_PUBLISH`'s address, port 10022; empty: no vault); see
+  [backup.md](backup.md).
+- `MAILHUB_VAULT_ADDRESS`: the name or address other hubs reach the vault
+  at, put in its pairing codes (default: the published address, or this
+  host's name when that is `0.0.0.0`).
 
 ## Updating
 

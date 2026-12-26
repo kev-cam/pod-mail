@@ -118,6 +118,27 @@ LINK_SECONDS = 300
 
 # ---------------------------------------------------------------- site files
 
+PAIR_PREFIX = "pmpair1:"
+
+
+def parse_pairing(code):
+    """a pairing code from another hub's Backup page: {host, port, token, fingerprint, mode}"""
+    code = "".join((code or "").split())
+    if not code.startswith(PAIR_PREFIX):
+        raise ValueError("that is not a pairing code (it starts with pmpair1:)")
+    try:
+        j = json.loads(base64.urlsafe_b64decode(code[len(PAIR_PREFIX):] + "=" * (-len(code) % 4)))
+        out = {"host": j["h"], "port": int(j["p"]), "token": j["t"], "fingerprint": j["f"], "mode": j.get("m", "space")}
+    except (ValueError, KeyError, TypeError):
+        raise ValueError("the pairing code is damaged: copy all of it")
+    if not re.fullmatch(r"[A-Za-z0-9.:-]{1,253}", str(out["host"])) or not 0 < out["port"] < 65536 \
+            or not re.fullmatch(r"[A-Za-z0-9_-]{20,100}", str(out["token"])) \
+            or not re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}", str(out["fingerprint"])) \
+            or out["mode"] not in ("space", "mirror"):
+        raise ValueError("the pairing code is damaged: copy all of it")
+    return out
+
+
 class Site:
     """The site directory: users file, accounts.d, admin.toml, fetch.toml."""
 
@@ -348,6 +369,10 @@ class Site:
                 if not re.fullmatch(r"(-----BEGIN CERTIFICATE-----[A-Za-z0-9+/=\s]+-----END CERTIFICATE-----\s*)+", ca):
                     raise ValueError("the CA certificate: PEM, -----BEGIN CERTIFICATE----- ...")
                 put["ca.pem"] = ca + "\n"
+        elif kind == "hub":
+            code = parse_pairing(f.get("code", ""))
+            d.update(host=code["host"], port=code["port"], mode=code["mode"])
+            put["pairing"] = "".join(f.get("code", "").split()) + "\n"
         elif kind == "local":
             allowed = [x for x in os.environ.get("MAILHUB_BACKUP_DIRS", "").split(":") if x]
             if f.get("dir") not in allowed:
@@ -363,6 +388,55 @@ class Site:
                 self.write_backup_secret(name, what, value)
             self.write_backup_toml(self.backup_destinations() + [d])
         return d
+
+    # --- the vault: other hubs' backups kept here (the NAME-vault container)
+    @staticmethod
+    def vault_address():
+        v = os.environ.get("MAILHUB_VAULT", "")
+        return v if re.fullmatch(r"[A-Za-z0-9.:-]{1,253}:\d{1,5}", v) else ""
+
+    @staticmethod
+    def vault_status():
+        try:
+            with open(os.path.join(CTL_DIR, "vault", "status.json"), encoding="utf-8") as f:
+                st = json.load(f)
+            return st if isinstance(st, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def make_pairing_code(self, mode, for_user="", standby=False):
+        """a one-time pairing code (an hour), for another hub's Backup → Another hub"""
+        addr = self.vault_address()
+        fp = self.vault_status().get("fingerprint", "")
+        if not addr:
+            raise ValueError("this hub has no vault")
+        if not re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}", fp):
+            raise ValueError("the vault is not running yet; try again in a minute")
+        if mode not in ("space", "mirror") or (for_user and not re.fullmatch(r"c-[a-z0-9][a-z0-9-]{0,40}", for_user)):
+            raise ValueError("not a kind of pairing")
+        tok = secrets.token_urlsafe(24)
+        exp = int(time.time()) + 3600
+        t = {"token": tok, "mode": mode, "expires": exp, "for": for_user, "standby": bool(standby)}
+        d = os.path.join(CTL_DIR, "vault")
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        self.write_atomic(os.path.join(d, "token.json"), json.dumps(t), mode=0o600)
+        host, port = addr.rsplit(":", 1)
+        j = json.dumps({"h": host, "p": int(port), "t": tok, "f": fp, "m": mode}, separators=(",", ":"))
+        return PAIR_PREFIX + base64.urlsafe_b64encode(j.encode()).decode().rstrip("="), exp
+
+    @staticmethod
+    def standby_of():
+        try:
+            with open(os.path.join(CTL_DIR, "vault", "standby.json"), encoding="utf-8") as f:
+                u = json.load(f).get("client", "")
+            return u if re.fullmatch(r"c-[a-z0-9][a-z0-9-]{0,40}", u or "") else ""
+        except (OSError, ValueError, AttributeError):
+            return ""
+
+    def set_standby(self, user):
+        d = os.path.join(CTL_DIR, "vault")
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        self.write_atomic(os.path.join(d, "standby.json"), json.dumps({"client": user} if user else {}))
 
     def toggle_backup_destination(self, name):
         with self.lock():
@@ -1521,6 +1595,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             note = ('<div class="msg err">You are signed in with the default password. '
                     '<a href="/password">Change it</a>: it must be changed before any mail account fetches.</div>')
         hold = self.app.site.hold() if sess else None
+        if hold and hold.get("reason") == "standby":
+            note += (f'<div class="msg err">This hub is a standby of hub {esc(hold.get("from_hub", "?"))} on '
+                     f'{esc(hold.get("from_host", "?"))}: it restores each of its backups (the last, snapshot '
+                     f'{esc(hold.get("snapshot", ""))}, {esc(since(hold.get("at", 0)))}) and stays on hold: no '
+                     f'fetching, no peer sync, no desktop, no backups of its own. To make this hub the one in use, '
+                     f'<b>stop the other hub first</b>, then <form method=post action="/hold/promote" class=inline>'
+                     f'<input type=hidden name=csrf value="{esc(sess["csrf"])}"><label class=inline><input '
+                     f'type=checkbox name=confirm value=yes> the other hub is stopped</label> <button>Promote</button>'
+                     f'</form></div>')
+            hold = None
         if hold:
             what = {"restored": "restored from a backup", "standby": "a standby mirror"}.get(hold.get("reason"), "on hold")
             frm = f" (snapshot {hold.get('snapshot', '')} of hub {hold.get('from_hub', '?')} on {hold.get('from_host', '?')})" \
@@ -1728,6 +1812,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                   "/backup/remove": lambda: self.backup_action("remove", f, sess),
                   "/backup/restore": lambda: self.backup_restore(f, sess),
                   "/hold/resume": lambda: self.hold_resume(sess),
+                  "/hold/promote": lambda: self.hold_promote(f, sess),
+                  "/vault/code": lambda: self.vault_code(f, sess),
+                  "/vault/standby": lambda: self.vault_standby(f, sess),
                   "/start/new": lambda: self.start_new(sess)}
         if path not in routes:
             return self.send(404, "not found", "text/plain")
@@ -3119,6 +3206,8 @@ each account is added with its own password here, which the fetcher keeps.</p>
         return dests, st, pending
 
     def backup_problems(self):
+        if (self.app.site.hold() or {}).get("reason") == "standby":
+            return []           # (its backups are the other hub's to make)
         dests, st, _ = self.backup_state()
         out = []
         for d in dests:
@@ -3164,6 +3253,10 @@ each account is added with its own password here, which the fetcher keeps.</p>
             s = st.get(n, {})
             if s.get("running"):
                 state = f"<b>{esc(s['running'])}…</b>"
+            elif s.get("pair_error"):
+                state = f'<span class=err>pairing failed: {esc(s["pair_error"])}</span>'
+            elif d.get("kind") == "hub" and not s.get("paired"):
+                state = "<span class=muted>pairing…</span>"
             elif s.get("verify_error"):
                 state = f'<span class=err>cannot be used: {esc(s["verify_error"])}</span>'
             elif s.get("last_error"):
@@ -3189,6 +3282,8 @@ each account is added with its own password here, which the fetcher keeps.</p>
                     button("check", "Check") + " " +
                     button("toggle", "Turn off" if d.get("enabled", True) else "Turn on") + " " +
                     button("remove", "Remove", '<label class=inline><input type=checkbox name=confirm value=yes> sure</label> '))
+            if d.get("kind") == "hub" and d.get("mode") == "mirror":
+                state += "<br><span class=muted>a mirror: the other hub can restore these backups</span>"
             rows += (f"<tr><td><b>{esc(n)}</b></td><td>{esc(self.app.site.backup_where(d))}</td>"
                      f"<td>{state}</td><td>{acts}</td></tr>")
         if rows:
@@ -3203,6 +3298,7 @@ each account is added with its own password here, which the fetcher keeps.</p>
         if show and any(d["name"] == show for d in dests):
             body.append(self.snapshots_html(show, st.get(show, {})))
         body.append(self.backup_forms(csrf))
+        body.append(self.vault_html(csrf))
         try:
             with open(os.path.join(CTL_DIR, "backup.log"), encoding="utf-8") as f:
                 tail = f.read().splitlines()[-25:]
@@ -3259,6 +3355,15 @@ each account is added with its own password here, which the fetcher keeps.</p>
 {pw}<button>{"List its snapshots" if purpose == "restore" else "Save and check"}</button></fieldset></form>
 <p class=muted>For R2: in Cloudflare's dashboard, R2 → Create bucket, then Manage API tokens → Create API token with
 <i>Object Read &amp; Write</i> on that bucket; it shows the access key ID, the secret and the endpoint.</p>"""]
+        out.append(f"""<h3>Another hub</h3>
+<form method=post action="/backup/add"><fieldset><input type=hidden name=csrf value="{csrf}">{hidden}<input type=hidden name=kind value=hub>
+<label><span>Name</span><input type=text name=name value="otherhub" pattern="[a-z0-9][a-z0-9-]{{0,31}}"></label>
+<label><span>Pairing code</span><textarea name=code rows=3 placeholder="pmpair1:… from the other hub's Backup page"></textarea></label>
+{pw}<button>{"Pair, then list its snapshots" if purpose == "restore" else "Pair and save"}</button></fieldset></form>
+<p class=muted>On the other hub, <b>Backup → Make a pairing code</b> (it works once, for an hour).
+{"To restore from it, the code is the one made there for this hub's backups (<i>A new code for it</i>)."
+ if purpose == "restore" else "The backups are encrypted with the password here: the other hub keeps them and cannot "
+ "read them, unless its code made it a mirror."}</p>""")
         allowed = [d for d in os.environ.get("MAILHUB_BACKUP_DIRS", "").split(":") if d]
         if allowed:
             opts = "".join(f"<option>{esc(d)}</option>" for d in allowed)
@@ -3290,11 +3395,14 @@ a disk or a network share, best not the disk the hub is on.</p>""")
             if f.get("purpose") == "restore":
                 return self.flash("/start", "err", str(e))
             return self.backup_page(sess, ("err", str(e)))
+        if d["kind"] == "hub":
+            self.backup_request("pair", d["name"])
         if restore:
             self.backup_request("snapshots", d["name"])
             log.info("backup destination %s (%s) added to restore from, by %s", d["name"], d["kind"], sess["user"])
             return self.redirect("/backup?" + urllib.parse.urlencode({"show": d["name"]}))
-        self.backup_request("verify", d["name"])
+        # (pairing makes the repository; then a first backup)
+        self.backup_request("backup" if d["kind"] == "hub" else "verify", d["name"])
         log.info("backup destination %s (%s) saved by %s", d["name"], d["kind"], sess["user"])
         return self.backup_page(sess, ("ok", f"Saved {d['name']}; checking that it can be reached…"),
                                 shown_password=pw if gen else None)
@@ -3314,6 +3422,107 @@ a disk or a network share, best not the disk the hub is on.</p>""")
                   "the hub starts again, on hold. These pages are away meanwhile (a minute or two, more for a lot of "
                   "mail).</p><p>Then <a href=\"/login\">sign in</a> as an admin of the restored hub, check it, and "
                   "press Resume.</p><meta http-equiv=refresh content=\"20;url=/login\">", sess, "/backup")
+
+    def vault_html(self, csrf, for_start=False):
+        site = self.app.site
+        addr = site.vault_address()
+        if not addr:
+            return ("<h2>Other hubs' backups</h2><p class=muted>This hub can keep other hubs' backups, and be a "
+                    "mirror of one, once <code>deploy/install.sh</code> gives it a vault "
+                    "(<code>MAILHUB_VAULT_PUBLISH</code>, or <code>MAILHUB_IMAPS_PUBLISH</code>).</p>")
+        st = site.vault_status()
+        standby = site.standby_of()
+        rows = ""
+        for c in st.get("clients", []):
+            u = c.get("user", "")
+            mode = "a mirror" if c.get("mode") == "mirror" else "keeps its backups"
+            acts = (f'<form method=post action="/vault/code" class=inline><input type=hidden name=csrf value="{csrf}">'
+                    f'<input type=hidden name=for value="{esc(u)}"><input type=hidden name=mode value="{esc(c.get("mode", "space"))}">'
+                    '<button>A new code for it</button></form>')
+            if c.get("mode") == "mirror":
+                on = standby == u
+                acts += (f' <form method=post action="/vault/standby" class=inline><input type=hidden name=csrf '
+                         f'value="{csrf}"><input type=hidden name=client value="{esc(u)}"><input type=hidden name=on '
+                         f'value="{0 if on else 1}"><button>{"Stop being its standby" if on else "Be its standby"}</button></form>')
+                if on:
+                    acts += (f' <form method=post action="/vault/standby" class=inline><input type=hidden name=csrf '
+                             f'value="{csrf}"><input type=hidden name=client value="{esc(u)}"><input type=hidden '
+                             'name=on value=now><button>Restore its newest now</button></form>')
+            rows += (f"<tr><td><b>{esc(c.get('name', ''))}</b> <span class=muted>{esc(c.get('host', ''))}</span>"
+                     f"{' <i>(this hub is its standby)</i>' if standby == u else ''}</td><td>{esc(mode)}</td>"
+                     f"<td>{esc(since(c['last_upload'])) if c.get('last_upload') else 'nothing yet'}</td>"
+                     f"<td>{c.get('snapshots', 0)}</td><td>{esc(nbytes(c.get('bytes', 0)))}</td><td>{acts}</td></tr>")
+        out = [] if for_start else [
+            "<h2>Other hubs' backups</h2>",
+            f"<p>This hub's vault, at <code>{esc(addr)}</code> (host key <code>{esc(st.get('fingerprint', '…'))}</code>), "
+            "keeps other hubs' backups, encrypted with their passwords. A hub that pairs as a <b>mirror</b> also "
+            "hands over its password, so that this hub can restore its backups and be its standby.</p>"]
+        if rows and not for_start:
+            out.append("<table><tr><th>Hub</th><th>Kind</th><th>Last upload</th><th>Snapshots</th><th>Size</th><th></th></tr>"
+                       f"{rows}</table>")
+        if st.get("code") and not for_start:
+            out.append(f"<p class=muted>A pairing code is waiting to be used ({esc(st['code'].get('mode', ''))}), "
+                       f"until {esc(time.strftime('%H:%M', time.localtime(st['code'].get('expires', 0))))}.</p>")
+        if for_start:
+            out.append(f'<form method=post action="/vault/code"><input type=hidden name=csrf value="{csrf}">'
+                       '<input type=hidden name=mode value=mirror><input type=hidden name=standby value=yes>'
+                       '<button>Make a pairing code for the other hub</button></form>')
+        else:
+            out.append(f'<form method=post action="/vault/code"><fieldset><input type=hidden name=csrf value="{csrf}">'
+                       '<label><span>For a hub that</span><select name=mode><option value=space>keeps its backups here'
+                       '</option><option value=mirror>is mirrored here (hands over its password)</option></select></label>'
+                       '<button>Make a pairing code</button></fieldset></form>')
+        return "".join(out)
+
+    def vault_code(self, f, sess):
+        site = self.app.site
+        mode, for_user = f.get("mode", "space"), f.get("for", "")
+        standby = f.get("standby") == "yes"
+        try:
+            code, exp = site.make_pairing_code(mode, for_user, standby)
+        except (ValueError, OSError) as e:
+            return self.flash("/start" if standby else "/backup", "err", str(e))
+        if standby:
+            site.mark_started()
+        log.info("pairing code (%s%s) made by %s", mode, f" for {for_user}" if for_user else "", sess["user"])
+        what = ("This hub becomes the other hub's standby once that hub has paired with it and sent its first "
+                "backup: it then restores it, on hold, and each one after (every 15 minutes it looks)."
+                if standby else
+                "The other hub then sends its backups here" + (", and this hub can restore them." if mode == "mirror" else
+                                                               ", encrypted: this hub cannot read them."))
+        self.page("Pairing code", f"""<h1>Pairing code</h1>
+<p>On the other hub: <b>Backup → Another hub</b>, and paste this in <i>Pairing code</i>. It works once, until
+{esc(time.strftime('%H:%M', time.localtime(exp)))}.</p><pre class=wrap>{esc(code)}</pre><p>{esc(what)}</p>
+<p><a href="/backup">Back to Backup</a></p>""", sess, "/backup")
+
+    def vault_standby(self, f, sess):
+        site = self.app.site
+        u, on = f.get("client", ""), f.get("on", "")
+        clients = {c.get("user"): c for c in site.vault_status().get("clients", [])}
+        if u not in clients or clients[u].get("mode") != "mirror":
+            return self.flash("/backup", "err", "not a mirror kept here")
+        if on == "now":
+            self.backup_request("standby")
+            return self.flash("/backup", "ok", "Looking for a new snapshot to restore…")
+        site.set_standby(u if on == "1" else "")
+        log.info("standby of %s %s by %s", u, "on" if on == "1" else "off", sess["user"])
+        if on == "1":
+            self.backup_request("standby")
+            return self.flash("/backup", "ok", f"This hub is now {clients[u].get('name', u)}'s standby: it restores "
+                              "its newest backup now, and each one after; it is on hold meanwhile.")
+        return self.flash("/backup", "ok", "This hub is not a standby any more (what it restored stays, on hold).")
+
+    def hold_promote(self, f, sess):
+        hold = self.app.site.hold() or {}
+        if hold.get("reason") != "standby":
+            return self.redirect("/users")
+        if f.get("confirm") != "yes":
+            return self.flash("/users", "err", "Stop the other hub first, then tick that it is stopped.")
+        self.app.site.set_standby("")
+        self.backup_request("resume")
+        log.info("standby promoted by %s", sess["user"])
+        return self.flash("/users", "ok", "Promoted: this hub is the one in use; fetching, peer sync and the "
+                          "desktop start in a few seconds, and backups run again.")
 
     def hold_resume(self, sess):
         if not self.app.site.hold():
@@ -3341,7 +3550,7 @@ hub's backups and restores each one, on hold, ready to take over (Promote). On t
         self.page("A new hub", body, sess, "/start", self.msg_from_query())
 
     def mirror_start_html(self, csrf):
-        return "<p class=muted>(This hub has no vault to receive backups yet.)</p>"
+        return self.vault_html(csrf, for_start=True)
 
     def start_new(self, sess):
         self.app.site.mark_started()

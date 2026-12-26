@@ -20,12 +20,20 @@ Run by deploy/hubctl.sh in the mailhub-backup image, with
     mailhub-backup request-action FILE    print what a request asks for (for hubctl), or "invalid"
     mailhub-backup request-prepare FILE   before a restore: a snapshot of the hub as it is
     mailhub-backup notify                 tell the admins (LMTP) about stale or failing backups
+    mailhub-backup pair DEST              pair with another hub's vault (its pairing code in /secrets)
+    mailhub-backup standby-check          a standby: print "restore SNAP" when its mirror has a new one
+    mailhub-backup standby-restore SNAP   a standby: restore its mirror's snapshot, on hold
+
+Pairing writes the destination's ssh key, the vault's host key and the ssh
+user into /secrets (mounted read-write for it). A standby reads its mirror's
+repository from the NAME-vault volume at /vaultvol (read-only).
 
 Passwords are read from files and passed to restic as files or in its
 environment; they are never logged, printed or put on a command line.
 
 SPDX-License-Identifier: GPL-3.0-or-later
 """
+import base64
 import datetime
 import json
 import os
@@ -33,6 +41,7 @@ import re
 import smtplib
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 import email.message
@@ -40,6 +49,7 @@ import email.utils
 
 VOL, SITE, SECRETS, CTL, LOCAL = "/vol", "/site", "/secrets", "/ctl", "/local"
 MANIFEST = "/meta/manifest.json"
+VAULTVOL = "/vaultvol"      # (a standby: the NAME-vault volume, read-only)
 HUB = os.environ.get("MAILHUB_NAME", "mailhub")
 NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 SNAP_RE = re.compile(r"[0-9a-f]{8,64}|latest")
@@ -158,14 +168,25 @@ class Repo:
             if not NAME_RE.fullmatch(sub):
                 raise ValueError("the directory name is not valid")
             self.repo = f"{mounted[base]}/{sub}"
+        elif kind == "vault":   # a standby reading its mirror's repository in this hub's own vault
+            user = d.get("user", "")
+            self.env["RESTIC_PASSWORD_FILE"] = os.path.join(VAULTVOL, "mirror", f"{user}.password")
+            self.repo = os.path.join(VAULTVOL, "clients", user, "repo")
+            self.opts = ["--no-lock"]
         else:   # another hub's vault (sftp)
-            host, port, user = d.get("host", ""), str(d.get("port", "")), d.get("user", "")
-            if not re.fullmatch(r"[A-Za-z0-9.:-]{1,253}", host) or not port.isdigit() or not NAME_RE.fullmatch(user):
+            host, port = d.get("host", ""), str(d.get("port", ""))
+            try:
+                user = secret(f"backup-{name}.ssh-user")
+            except OSError:
+                raise ValueError("not paired with the other hub yet")
+            if not re.fullmatch(r"[A-Za-z0-9.:-]{1,253}", host) or not port.isdigit() \
+                    or not re.fullmatch(r"c-[a-z0-9][a-z0-9-]{0,40}", user):
                 raise ValueError("the hub's address is not valid")
             key = os.path.join(SECRETS, f"backup-{name}.ssh-key")
             known = os.path.join(SECRETS, f"backup-{name}.known_hosts")
             ssh = (f"ssh -p {port} -i {key} -o IdentitiesOnly=yes -o UserKnownHostsFile={known} "
-                   f"-o StrictHostKeyChecking=yes -o BatchMode=yes -o ServerAliveInterval=30 {user}@{host} -s sftp")
+                   f"-o StrictHostKeyChecking=yes -o BatchMode=yes -o ServerAliveInterval=30 "
+                   f"-o ConnectTimeout=20 {user}@{host} -s sftp")
             self.repo = "sftp::/repo"
             self.opts = ["-o", f"sftp.command={ssh}"]
 
@@ -220,7 +241,15 @@ def volumes():
     return sorted(v for v in os.listdir(VOL) if os.path.isdir(os.path.join(VOL, v))) if os.path.isdir(VOL) else []
 
 
+def standby():
+    """this hub is a standby of another (on hold, its site the other hub's)"""
+    return read_json(os.path.join(SITE, "hold"), {}).get("reason") == "standby"
+
+
 def backup(names=None, tags=(), forget=True):
+    if standby():
+        log("backup: this hub is a standby; the backups are the other hub's to make")
+        return 0
     dests = destinations()
     todo = [n for n in (names or dests) if n in dests and (names or dests[n].get("enabled", True))]
     if not todo:
@@ -345,19 +374,20 @@ def empty_dir(d):
     subprocess.run(["find", d, "-mindepth", "1", "-delete"], check=True)
 
 
-def restore(name, snap):
+def restore(name, snap, repo=None, reason="restored"):
     """the snapshot into the volumes (mounted read-write at /vol) and the site
     directory (read-write at /site). The site as it was is kept in
     /ctl/before-restore-TIME/; this machine's own desktop keys and the
     backup destinations the snapshot does not have are kept; the work queued
     for the desktop is set aside; the hub is put on hold (SITE/hold) until
     an admin resumes it."""
-    d = destinations().get(name)
-    if not d:
-        raise ValueError(f"no destination {name}")
+    if repo is None:
+        d = destinations().get(name)
+        if not d:
+            raise ValueError(f"no destination {name}")
+        repo = Repo(name, d)
     if not SNAP_RE.fullmatch(snap):
         raise ValueError("not a snapshot id")
-    repo = Repo(name, d)
     stage = "/restore-stage"
     if os.path.isdir(stage):
         empty_dir(stage)
@@ -436,7 +466,7 @@ def restore(name, snap):
     if os.path.exists(os.path.join(stage, "meta", "manifest.json")):
         man = read_json(os.path.join(stage, "meta", "manifest.json"), {})
         write_atomic(os.path.join(CTL, "restored-manifest.json"), json.dumps(man, indent=1))
-    write_atomic(HOLD, json.dumps({"reason": "restored", "at": now(), "destination": name, "snapshot": snap,
+    write_atomic(HOLD, json.dumps({"reason": reason, "at": now(), "destination": name, "snapshot": snap,
                                    "from_hub": man.get("hub", ""), "from_host": man.get("host", ""),
                                    "from_commit": man.get("pod_mail_commit", ""), "set_aside": moved,
                                    "kept": os.path.basename(keep)}, indent=1))
@@ -457,9 +487,170 @@ def before_restore(name):
     return backup([name], tags=("before-restore",), forget=False)
 
 
+# --- another hub's vault: pairing
+
+PAIR_PREFIX = "pmpair1:"
+
+
+def parse_pairing(code):
+    """a pairing code (from the other hub's Backup page): {host, port, token, fingerprint, mode}"""
+    code = "".join(code.split())
+    if not code.startswith(PAIR_PREFIX):
+        raise ValueError("not a pairing code")
+    try:
+        j = json.loads(base64.urlsafe_b64decode(code[len(PAIR_PREFIX):] + "=" * (-len(code) % 4)))
+        out = {"host": j["h"], "port": int(j["p"]), "token": j["t"], "fingerprint": j["f"], "mode": j.get("m", "space")}
+    except (ValueError, KeyError, TypeError):
+        raise ValueError("the pairing code is damaged")
+    if not re.fullmatch(r"[A-Za-z0-9.:-]{1,253}", out["host"]) or not 0 < out["port"] < 65536 \
+            or not re.fullmatch(r"[A-Za-z0-9_-]{20,100}", out["token"]) \
+            or not re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}", out["fingerprint"]) or out["mode"] not in ("space", "mirror"):
+        raise ValueError("the pairing code is damaged")
+    return out
+
+
+def write_secret(name, data, mode=0o400):
+    p = os.path.join(SECRETS, name)
+    tmp = p + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(data)
+    os.chmod(tmp, mode)
+    os.chown(tmp, 0, 0)
+    os.replace(tmp, p)
+
+
+def pair(name):
+    """this hub's key handed to the other hub's vault, with the pairing code's
+    one-time token; the vault's host key checked against the code first"""
+    d = destinations().get(name)
+    if not d or d.get("kind") != "hub":
+        raise ValueError(f"no destination {name} on another hub")
+    code = parse_pairing(secret(f"backup-{name}.pairing"))
+    host, port = code["host"], code["port"]
+    set_status(name, running="pair", started=now())
+    r = subprocess.run(["ssh-keyscan", "-T", "15", "-t", "ed25519", "-p", str(port), host],
+                       capture_output=True, text=True, timeout=60)
+    known = ""
+    for line in r.stdout.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        f = subprocess.run(["ssh-keygen", "-lf", "-"], input=line, capture_output=True, text=True)
+        if f.returncode == 0 and f.stdout.split()[1:2] == [code["fingerprint"]]:
+            known = line + "\n"
+    if not known:
+        raise RuntimeError(f"the vault at {host}:{port} cannot be reached, or its key is not the one in the pairing code")
+    with tempfile.TemporaryDirectory() as t:
+        k = os.path.join(t, "key")
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"pod-mail {HUB}", "-f", k], check=True)
+        kh = os.path.join(t, "known_hosts")
+        with open(kh, "w", encoding="utf-8") as f:
+            f.write(known)
+        tokf = os.path.join(t, "token")
+        with open(tokf, "w", encoding="utf-8") as f:
+            f.write(code["token"])
+        ask = os.path.join(t, "askpass")
+        with open(ask, "w", encoding="utf-8") as f:
+            f.write(f"#!/bin/sh\ncat {tokf}\n")
+        os.chmod(ask, 0o700)
+        man = read_json(MANIFEST, {})
+        req = {"name": HUB, "host": man.get("host", ""), "pubkey": open(k + ".pub", encoding="utf-8").read().strip()}
+        if code["mode"] == "mirror":
+            req["password"] = secret(f"backup-{name}.password")
+        env = dict(os.environ, SSH_ASKPASS=ask, SSH_ASKPASS_REQUIRE="force", DISPLAY=":0")
+        # (a code made a moment ago is in the vault's accounts within a second
+        # or two; a refused sign-in is tried again for a little while)
+        for attempt in range(5):
+            r = subprocess.run(["ssh", "-T", "-p", str(port), "-o", f"UserKnownHostsFile={kh}",
+                                "-o", "StrictHostKeyChecking=yes", "-o", "PubkeyAuthentication=no",
+                                "-o", "PreferredAuthentications=password", "-o", "NumberOfPasswordPrompts=1",
+                                "-o", "ConnectTimeout=20", f"enroll@{host}"],
+                               input=json.dumps(req), capture_output=True, text=True, env=env, timeout=120)
+            if "denied" not in r.stderr:
+                break
+            time.sleep(3)
+        ans = {}
+        for line in r.stdout.splitlines():
+            try:
+                ans = json.loads(line)
+            except ValueError:
+                pass
+        if not ans.get("user"):
+            err = ans.get("error") or ("the pairing code was refused (used, or expired)" if "denied" in r.stderr
+                                       else (r.stderr.strip().splitlines() or ["no answer"])[-1])
+            raise RuntimeError(err)
+        write_secret(f"backup-{name}.ssh-key", open(k, encoding="utf-8").read())
+        write_secret(f"backup-{name}.known_hosts", known)
+        write_secret(f"backup-{name}.ssh-user", ans["user"] + "\n")
+    os.remove(os.path.join(SECRETS, f"backup-{name}.pairing"))
+    set_status(name, running="", paired=now(), vault_user=ans["user"], vault_mode=ans.get("mode", ""), pair_error="")
+    log(f"paired {name} with the vault at {host}:{port} as {ans['user']} ({ans.get('mode')})")
+    return verify(name)
+
+
+# --- a standby: this hub restores each new snapshot of a mirror it keeps
+
+def standby_client():
+    s = read_json(os.path.join(CTL, "vault", "standby.json"), {})
+    u = s.get("client", "") if isinstance(s, dict) else ""
+    if not re.fullmatch(r"c-[a-z0-9][a-z0-9-]{0,40}", u or ""):
+        return None
+    if not os.path.isdir(os.path.join(VAULTVOL, "clients", u, "repo")) \
+            or not os.path.exists(os.path.join(VAULTVOL, "mirror", f"{u}.password")):
+        return None
+    return u
+
+
+def standby_repo(u):
+    return Repo(f"standby-{u}", {"kind": "vault", "user": u})
+
+
+def standby_check():
+    u = standby_client()
+    if not u:
+        print("none")
+        return 0
+    repo = standby_repo(u)
+    try:
+        snaps = json.loads(repo.run("snapshots", "--json").stdout or "[]")
+    except (RuntimeError, ValueError) as e:
+        log(f"standby: the mirror {u} cannot be read: {e}")
+        print("none")
+        return 0
+    snaps = [x for x in snaps if "before-restore" not in (x.get("tags") or [])]
+    if not snaps:
+        print("none")
+        return 0
+    last = max(snaps, key=lambda x: x.get("time", ""))
+    sid = last.get("short_id") or last["id"][:8]
+    st = read_json(os.path.join(CTL, "vault", "standby-state.json"), {})
+    if st.get("client") == u and st.get("snapshot") == sid:
+        print("none")
+        return 0
+    print(f"restore {sid}")
+    return 0
+
+
+def standby_restore(snap):
+    u = standby_client()
+    if not u:
+        log("standby: no mirror to restore")
+        return 1
+    try:
+        restore(f"standby-{u}", snap, repo=standby_repo(u), reason="standby")
+    except Exception as e:      # noqa: BLE001
+        log(f"standby: restoring {snap} of {u} FAILED: {e}")
+        set_status(f"standby-{u}", running="", restore_error=str(e)[:500], restore_error_at=now())
+        return 1
+    hold = read_json(os.path.join(SITE, "hold"), {})
+    write_atomic(os.path.join(SITE, "hold"), json.dumps(dict(hold, client=u), indent=1))
+    write_atomic(os.path.join(CTL, "vault", "standby-state.json"),
+                 json.dumps({"client": u, "snapshot": snap, "at": now()}, indent=1))
+    return 0
+
+
 # --- requests from the admin service (files in /ctl/requests)
 
-ACTIONS = {"backup", "snapshots", "check", "verify", "restore", "resume"}
+ACTIONS = {"backup", "snapshots", "check", "verify", "restore", "resume", "pair", "standby"}
 
 
 def parse_request(path):
@@ -474,7 +665,7 @@ def parse_request(path):
     action, dest, snap = r.get("action"), r.get("destination", ""), r.get("snapshot", "")
     if action not in ACTIONS:
         return None
-    if (action == "backup" and dest == "") or action == "resume":
+    if (action == "backup" and dest == "") or action in ("resume", "standby"):
         return action, "", ""
     if not isinstance(dest, str) or dest not in destinations():
         return None
@@ -504,8 +695,15 @@ def request(path):
         return check(dest)
     if action == "verify":
         return verify(dest)
-    if action == "resume":
-        return 0            # (hubctl lifts the hold and starts the desktop)
+    if action in ("resume", "standby"):
+        return 0            # (hubctl does these)
+    if action == "pair":
+        try:
+            return pair(dest)
+        except Exception as e:      # noqa: BLE001
+            set_status(dest, running="", pair_error=str(e)[:500])
+            log(f"pairing {dest} FAILED: {e}")
+            return 1
     try:
         return restore(dest, snap)
     except Exception as e:      # noqa: BLE001
@@ -519,6 +717,8 @@ def request(path):
 def notify():
     """mail the admins (to their hub INBOX, over LMTP) once a day while a
     destination fails or has no backup for two days"""
+    if standby():
+        return 0
     dests = destinations()
     st = status()
     problems = []
@@ -595,6 +795,12 @@ def main(argv):
         return 0
     if cmd == "notify":
         return notify()
+    if cmd == "pair" and len(args) == 1:
+        return pair(args[0])
+    if cmd == "standby-check" and not args:
+        return standby_check()
+    if cmd == "standby-restore" and len(args) == 1 and SNAP_RE.fullmatch(args[0]):
+        return standby_restore(args[0])
     raise SystemExit(__doc__)
 
 

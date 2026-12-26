@@ -187,8 +187,9 @@ for i, bad in enumerate([{"action": "restore", "destination": "disk", "snapshot"
                          {"action": "rm", "destination": "disk"}, {"action": "backup", "destination": "../x"}, "junk"]):
     with open(os.path.join(CTL, "requests", f"0-bad{i}.json"), "w") as f:
         f.write(json.dumps(bad) if not isinstance(bad, str) else bad)
-ok(wait(lambda: not [x for x in os.listdir(os.path.join(CTL, "requests")) if x.endswith(".json")], 60)
-   and open(os.path.join(CTL, "backup.log")).read().count("refused") >= 4, "bad requests are refused")
+# (each is moved aside before it is looked at: wait for the refusals themselves)
+ok(wait(lambda: not [x for x in os.listdir(os.path.join(CTL, "requests")) if x.endswith(".json")]
+        and open(os.path.join(CTL, "backup.log")).read().count("refused") >= 4, 90), "bad requests are refused")
 
 if S3 == "1":
     ca = open(f"{T}/ca.pem").read()

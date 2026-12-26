@@ -153,6 +153,19 @@ desktop set aside) and saying so on every page until Resume, the snapshot
 before the restore taken and not pruned with the daily ones, the site
 directory as it was kept aside. `KEEP=1` leaves the hub installed.
 
+    bash test/run-vault.sh        # another hub's vault, and mirrors
+
+Two hubs: A, and B with a vault published on this machine's address.
+B's pairing code; A pairs with it and backs up there; then B, still new,
+makes a mirror code on its first page, A pairs as a mirror, and B becomes
+its standby. Checks: a code works once; a code whose host key is not the
+vault's is refused; B cannot read a hub's backups that is not a mirror;
+the vault's user gets sftp in its own directory only, no command and no
+forwarding; the pairing user needs a good code; the standby restores A's
+backup and its newer one, on hold, with A's mail and users, makes no
+backups and shows no backup warnings, says so on every page with Promote;
+Promote refused without the tick, then the hold lifted.
+
     bash test/run-docs.sh         # the documents
 
 The documents converted in the store image as `deploy/install.sh` does it.

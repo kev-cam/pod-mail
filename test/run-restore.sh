@@ -110,6 +110,9 @@ def wait(cond, secs=180):
             pass
         time.sleep(1)
     return False
+def append_ok(m, msg):
+    typ, data = m.append("INBOX", None, None, msg)
+    assert typ == "OK", f"IMAP APPEND: {typ} {data}"
 def sh(*a, **kw):
     return subprocess.run(list(a), capture_output=True, text=True, **kw)
 def imap_count(user, pw):
@@ -147,7 +150,7 @@ ok(loc2 == "/users", "after 'Start a new hub' the hub is not new any more")
 
 m = imaplib.IMAP4("127.0.0.1", 10163); m.login("kc", PW)
 for i in range(3):
-    m.append("INBOX", None, None, f"From: a@example.com\r\nSubject: m{i}\r\n\r\nbody {i}\r\n".encode())
+    append_ok(m, f"From: a@example.com\r\nSubject: m{i}\r\n\r\nbody {i}\r\n".encode())
 m.logout()
 hostkey = sh("podman", "exec", f"{N}-desktop", "sh", "-c", "cat /etc/ssh/keys/*ed25519*.pub").stdout.strip()
 ok(hostkey.startswith("ssh-ed25519"), "the desktop has its ssh host key")
@@ -274,6 +277,9 @@ def wait(cond, secs=180):
             pass
         time.sleep(1)
     return False
+def append_ok(m, msg):
+    typ, data = m.append("INBOX", None, None, msg)
+    assert typ == "OK", f"IMAP APPEND: {typ} {data}"
 def sh(*a, **kw):
     return subprocess.run(list(a), capture_output=True, text=True, **kw)
 def active(unit):

@@ -60,6 +60,13 @@
 #   MAILHUB_BACKUP_TIME    when the nightly backup runs (default 03:30, local time)
 #   MAILHUB_BACKUP_DIRS    host directories (a second disk, a share) that backups
 #                          may be kept in, colon-separated (default none)
+#   MAILHUB_VAULT_PUBLISH  where the vault, which keeps other hubs' backups
+#                          (and makes this hub a mirror of one), is published
+#                          for them (default: MAILHUB_IMAPS_PUBLISH's address,
+#                          port 10022; empty: no vault)
+#   MAILHUB_VAULT_ADDRESS  the name or address other hubs reach the vault at,
+#                          put in its pairing codes (default: the published
+#                          address, or this host's name when that is 0.0.0.0)
 #
 # It also installs the documents (docs/) as manual pages in ~/.local/share/man
 # (man pod-mail) and as the admin interface's Help.
@@ -101,6 +108,20 @@ DIMG=localhost/mailhub-desktop:$TAG
 BIMG=localhost/mailhub-backup:$TAG
 BACKUP_TIME=${MAILHUB_BACKUP_TIME:-03:30}
 BACKUP_DIRS=${MAILHUB_BACKUP_DIRS:-}
+if [ -n "${MAILHUB_VAULT_PUBLISH+x}" ]; then
+  VAULT_PUB=$MAILHUB_VAULT_PUBLISH
+else
+  VAULT_PUB=
+  va=${IMAPS%:*}
+  case "$va" in ""|0.0.0.0|::|"[::]"|127.*|localhost) ;; *) VAULT_PUB=$va:10022;; esac
+fi
+VAULT_ADDR=
+if [ -n "$VAULT_PUB" ]; then
+  case "$VAULT_PUB" in *:[0-9]*) ;; *) echo "install: MAILHUB_VAULT_PUBLISH: ADDRESS:PORT" >&2; exit 1;; esac
+  va=${VAULT_PUB%:*}; va=${va#[}; va=${va%]}
+  case "$va" in ""|0.0.0.0|::) va=${FQDN:-$HOSTNAME_};; esac
+  VAULT_ADDR=${MAILHUB_VAULT_ADDRESS:-$va}:${VAULT_PUB##*:}
+fi
 SHARE=${XDG_DATA_HOME:-$HOME/.local/share}/pod-mail/$N
 rm -rf "${SHARE%/*}/help"     # (where the documents were before each hub had its own)
 DESKTOP=${MAILHUB_DESKTOP_PUBLISH-127.0.0.1:2222}
@@ -187,7 +208,7 @@ cat > "$Q/$N.network" <<EOF
 [Network]
 NetworkName=$N
 EOF
-for v in mail secrets fetch-state spool; do
+for v in mail secrets fetch-state spool ${VAULT_PUB:+vault}; do
   cat > "$Q/$N-$v.volume" <<EOF
 # pod-mail volume (written by deploy/install.sh)
 [Volume]
@@ -275,6 +296,7 @@ Volume=$SHARE/help:/usr/share/doc/pod-mail/help:ro,z
 Volume=$SHARE/ctl:/var/lib/mailhub/ctl:z
 Environment=MAILHUB_BACKUP_TIME=$BACKUP_TIME
 Environment=MAILHUB_BACKUP_DIRS=$BACKUP_DIRS
+Environment=MAILHUB_VAULT=$VAULT_ADDR
 PublishPort=$ADMIN:8080
 Environment=MAILHUB_DESKTOP=$DESKTOP
 # for the Mail setup page
@@ -434,6 +456,35 @@ else
   rm -f "$Q/$N-peersync.container"
 fi
 
+# --- the vault: other hubs' backups (sftp, keys only; pairing codes from the
+# admin pages). Not one of the units a restore stops.
+mkdir -p -m 700 "$SHARE/ctl/vault"
+if [ -n "$VAULT_PUB" ]; then
+  cat > "$Q/$N-vault.container" <<EOF
+# pod-mail vault: other hubs' backups (written by deploy/install.sh)
+[Unit]
+Description=pod-mail vault ($N)
+
+[Container]
+Image=$BIMG
+ContainerName=$N-vault
+Volume=$N-vault.volume:/vault
+Volume=$SHARE/ctl/vault:/ctl:z
+PublishPort=$VAULT_PUB:2222
+Entrypoint=/usr/local/bin/mailhub-vault
+Exec=serve
+
+[Service]
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+EOF
+else
+  rm -f "$Q/$N-vault.container" "$Q/$N-vault.volume"
+fi
+
 # --- backups: the host's side (deploy/hubctl.sh), a nightly timer, and a path
 # unit for what the admin service asks for (files in SHARE/ctl/requests)
 echo "$BACKUP_TIME" | grep -Eq '^[0-2][0-9]:[0-5][0-9]$' || die "MAILHUB_BACKUP_TIME: HH:MM"
@@ -446,7 +497,7 @@ mkdir -p -m 700 "$SHARE/ctl/requests" "$SHARE/cache"
 install -m 755 "$HERE/deploy/hubctl.sh" "$SHARE/hubctl.sh"
 bvols="mail secrets fetch-state spool${DESKTOP:+ desktop-home desktop-hostkeys}"
 { printf 'N=%q\nSITE=%q\nSHARE=%q\nBIMG=%q\nBACKUP_DIRS=%q\n' "$N" "$SITE" "$SHARE" "$BIMG" "$BACKUP_DIRS"
-  printf 'VOLS=%q\nUNITS=%q\n' "$bvols" "$units"; } > "$SHARE/hubctl.env"
+  printf 'VOLS=%q\nUNITS=%q\nVAULT=%q\n' "$bvols" "$units" "${VAULT_PUB:+1}"; } > "$SHARE/hubctl.env"
 # what was installed, kept with each backup: to rebuild a hub as it was
 jstr() { printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')"; }
 commit=$(git -C "$HERE" rev-parse HEAD 2>/dev/null || echo unknown)
@@ -457,7 +508,8 @@ commit=$(git -C "$HERE" rev-parse HEAD 2>/dev/null || echo unknown)
   echo " \"hub\": $(jstr "$N"), \"host\": $(jstr "$HOSTNAME_"), \"installed\": $(jstr "$(date -u +%Y-%m-%dT%H:%M:%SZ)"),"
   echo " \"settings\": {\"MAILHUB_IMAP_PUBLISH\": $(jstr "$IMAP"), \"MAILHUB_IMAPS_PUBLISH\": $(jstr "$IMAPS"),"
   echo "  \"MAILHUB_ADMIN_PUBLISH\": $(jstr "$ADMIN"), \"MAILHUB_DESKTOP_PUBLISH\": $(jstr "$DESKTOP"),"
-  echo "  \"MAILHUB_BACKUP_TIME\": $(jstr "$BACKUP_TIME"), \"MAILHUB_BACKUP_DIRS\": $(jstr "$BACKUP_DIRS")}"
+  echo "  \"MAILHUB_BACKUP_TIME\": $(jstr "$BACKUP_TIME"), \"MAILHUB_BACKUP_DIRS\": $(jstr "$BACKUP_DIRS"),"
+  echo "  \"MAILHUB_VAULT_PUBLISH\": $(jstr "$VAULT_PUB")}"
   echo "}"; } > "$SHARE/manifest.json"
 SD=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
 mkdir -p "$SD"
@@ -506,8 +558,35 @@ Unit=$N-ctl.service
 WantedBy=default.target
 EOF
 
+if [ -n "$VAULT_PUB" ]; then
+  cat > "$SD/$N-standby.service" <<EOF
+# pod-mail: a standby restores its mirror's newest snapshot (written by deploy/install.sh)
+[Unit]
+Description=pod-mail standby ($N)
+
+[Service]
+Type=oneshot
+ExecStart=$SHARE/hubctl.sh standby
+EOF
+  cat > "$SD/$N-standby.timer" <<EOF
+# pod-mail: a standby restores its mirror's newest snapshot (written by deploy/install.sh)
+[Unit]
+Description=pod-mail standby check ($N)
+
+[Timer]
+OnCalendar=*:0/15
+Persistent=false
+
+[Install]
+WantedBy=timers.target
+EOF
+else
+  systemctl --user disable -q --now $N-standby.timer 2>/dev/null || true
+  rm -f "$SD/$N-standby.service" "$SD/$N-standby.timer"
+fi
+
 systemctl --user daemon-reload
-systemctl --user enable -q --now $N-backup.timer $N-ctl.path
+systemctl --user enable -q --now $N-backup.timer $N-ctl.path ${VAULT_PUB:+$N-standby.timer}
 echo "== units: $units (in $Q)"
 if [ "$START" = --start ]; then
   # systemd remembers a network/volume unit as done even if the network or
@@ -516,7 +595,8 @@ if [ "$START" = --start ]; then
   for v in mail secrets fetch-state spool ${DESKTOP:+desktop-home desktop-hostkeys}; do
     podman volume exists $N-$v || systemctl --user restart $N-$v-volume.service
   done
-  systemctl --user restart $units || die "a service did not start; see: journalctl --user -u $N-store -n 30"
+  [ -n "$VAULT_PUB" ] && { podman volume exists $N-vault || systemctl --user restart $N-vault-volume.service; }
+  systemctl --user restart $units ${VAULT_PUB:+$N-vault} || die "a service did not start; see: journalctl --user -u $N-store -n 30"
   sleep 3
   systemctl --user --no-pager --lines=0 status $units | grep -E '^\S|Active:'
 else
@@ -574,6 +654,7 @@ if [ -n "$DESKTOP" ]; then
   echo "   in Thunderbird the hub is IMAP server 'store', port 143, no encryption, your mail login"
   echo "   or a VNC viewer (the TightVNC session): ssh -p ${DESKTOP##*:} -N -L 5900:127.0.0.1:5900 tb@${DESKTOP%:*}, then localhost:5900"
 fi
+[ -n "$VAULT_PUB" ] && echo "== vault for other hubs' backups: $VAULT_ADDR (published on $VAULT_PUB); pairing codes: Backup in the admin UI"
 if [ -n "$IMAPS" ]; then
   echo "== IMAP over TLS for other machines: $HOSTNAME_ port ${IMAPS##*:} (${IMAPS%:*}); settings: Users -> Mail setup"
 fi

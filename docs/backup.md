@@ -65,7 +65,10 @@ be read.
 - **A directory on the hub's machine**: a second disk, or a network share.
   Only the directories `deploy/install.sh` was given in
   `MAILHUB_BACKUP_DIRS` (colon-separated) can be chosen.
-- **Another hub** (its vault: see Mirrors below).
+- **Another hub**: its vault keeps this hub's backups, encrypted with the
+  password here, so that hub cannot read them (unless it is a mirror:
+  below). On the other hub, **Backup → Make a pairing code**; here,
+  **Another hub**, paste the code. See *Other hubs' backups* below.
 
 The page shows each destination's last backup (its size, the files, what
 was new), the last check, **Snapshots** (the list), **Check**, **Turn
@@ -122,6 +125,49 @@ The restored hub runs with the settings `deploy/install.sh` was given on
 this machine. Those of the old one are in the snapshot's manifest
 (`ctl/restored-manifest.json`), to install again with if wanted.
 
+## Other hubs' backups
+
+A hub can keep other hubs' backups in its **vault**: a container of its own
+(`NAME-vault`) that takes them over ssh, sftp only, each hub in a directory
+of its own that it cannot leave, signed in with a key; no shell and no
+forwarding. `deploy/install.sh` installs it when the hub is published for
+other machines (`MAILHUB_IMAPS_PUBLISH`'s address, port 10022), or where
+`MAILHUB_VAULT_PUBLISH` says; `MAILHUB_VAULT_ADDRESS` is the name the
+other hubs reach it by, if not that address ([install.md](install.md)).
+
+To pair two hubs, with nothing to type on either machine:
+
+1. on the hub that keeps the backups, **Backup → Make a pairing code**,
+   for a hub that *keeps its backups here* or that *is mirrored here*.
+   The code works once, for an hour. It holds the vault's address, its
+   host key's fingerprint and a one-time token;
+2. on the hub to back up, **Backup → Another hub**: a name, the code, and
+   the backup password (or *make one for me*). That hub checks that the
+   vault's host key is the one in the code, makes a key of its own, hands
+   it over with the token, and backs up.
+
+The vault's hubs are listed on its Backup page: when each last sent a
+backup, its snapshots, its size. **A new code for it** lets the same hub
+pair again (from a new machine, to restore its backups there: **Another
+hub** on its first page, with that code).
+
 ## Mirrors
 
-(To come.)
+A hub that pairs as a mirror (*is mirrored here*) also hands its backup
+password to the vault, so that the vault's hub can restore its backups and
+be its **standby**: a copy of it, kept on hold, ready to take over.
+
+- To make a new hub the standby of a running one: on the new hub's first
+  page, **A mirror of another hub → Make a pairing code for the other hub**;
+  on the running hub, **Backup → Another hub** with that code. The new hub
+  restores each of the running hub's backups as they come (it looks every
+  15 minutes; **Restore its newest now** on its Backup page does it at
+  once). On a hub already in use, **Be its standby** next to the mirrored
+  hub does the same, and replaces this hub with that one.
+- While a hub is a standby, it is on hold (*On hold*, above), makes no
+  backups of its own (its site directory is the other hub's) and says so on
+  every page.
+- **Promote** makes the standby the hub in use: first **stop the other
+  hub**, then tick that it is stopped and press **Promote**. The hold is
+  lifted, and the hub fetches, syncs and backs up from then on, to the other
+  hub's destinations (which it now has).

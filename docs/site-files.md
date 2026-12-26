@@ -50,5 +50,6 @@ directory.
 | `mailhub-spool` | work passed between the store, the admin service and the desktop |
 | `mailhub-desktop-home` | the desktop's Thunderbird and Chromium profiles |
 | `mailhub-desktop-hostkeys` | the desktop's ssh host keys |
+| `mailhub-vault` | other hubs' backups, and the vault's host key (only with a vault; not in this hub's own backups) |
 
 (With `MAILHUB_NAME`, its value in place of `mailhub`.)

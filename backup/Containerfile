@@ -1,10 +1,13 @@
 # mailhub backup: restic, and ssh for another hub's vault. Run by
 # deploy/hubctl.sh with the hub's volumes mounted (see mailhub_backup.py).
+# The same image is the NAME-vault container (mailhub_vault.py: sshd, sftp
+# only, keeping other hubs' backups).
 FROM docker.io/library/debian:trixie-slim
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      restic openssh-client python3 ca-certificates tzdata \
- && rm -rf /var/lib/apt/lists/*
+      restic openssh-client openssh-server openssl python3 ca-certificates tzdata \
+ && rm -rf /var/lib/apt/lists/* /etc/ssh/ssh_host_*
 COPY mailhub_backup.py /usr/local/bin/mailhub-backup
-RUN chmod 755 /usr/local/bin/mailhub-backup
+COPY mailhub_vault.py /usr/local/bin/mailhub-vault
+RUN chmod 755 /usr/local/bin/mailhub-backup /usr/local/bin/mailhub-vault
 ENTRYPOINT ["/usr/local/bin/mailhub-backup"]
