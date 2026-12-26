@@ -56,11 +56,15 @@
 #                          the desktop's). It is reached through a socket in
 #                          SITE/cdp, not a network.
 #   MAILHUB_NAME           prefix for units, containers and volumes (default mailhub)
+#   MAILHUB_IMAGE_TAG      tag of the images built and run (default latest)
+#
+# It also installs the documents (docs/) as manual pages in ~/.local/share/man
+# (man pod-mail) and as the admin interface's Help.
 #
 # For the services to run without a login session: loginctl enable-linger.
 set -eu
 HERE=$(cd "$(dirname "$0")/.." && pwd)
-usage() { sed -n '2,46p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,/^set -eu/{/^#/p}' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 [ $# -ge 1 ] || usage
 case "$1" in -*) usage;; esac
 mkdir -p "$1"
@@ -87,9 +91,11 @@ if [ -n "$IMAPS" ]; then
   case "$ia" in ""|0.0.0.0|::) ;; *:*|[0-9]*) TLS_SAN="$TLS_SAN,IP:$ia";; *) TLS_SAN="$TLS_SAN,DNS:$ia";; esac
 fi
 ADMIN=${MAILHUB_ADMIN_PUBLISH-127.0.0.1:10180}
-IMG=localhost/mailhub-store:latest
-FIMG=localhost/mailhub-fetch:latest
-DIMG=localhost/mailhub-desktop:latest
+TAG=${MAILHUB_IMAGE_TAG:-latest}
+IMG=localhost/mailhub-store:$TAG
+FIMG=localhost/mailhub-fetch:$TAG
+DIMG=localhost/mailhub-desktop:$TAG
+SHARE=${XDG_DATA_HOME:-$HOME/.local/share}/pod-mail
 DESKTOP=${MAILHUB_DESKTOP_PUBLISH-127.0.0.1:2222}
 Q=${XDG_CONFIG_HOME:-$HOME/.config}/containers/systemd
 die() { echo "install: $*" >&2; exit 1; }
@@ -130,6 +136,21 @@ for f in peers.toml fetch.toml; do [ -f "$SITE/$f" ] && chmod 644 "$SITE/$f"; do
 echo "== build $IMG $FIMG"
 podman build -q -t $IMG "$HERE/store" >/dev/null
 podman build -q -t $FIMG "$HERE/fetcher" >/dev/null
+
+# the documents: manual pages, and HTML for the admin interface's Help
+# (made in the store image, which has Python; the host needs none)
+mkdir -p "$SHARE/help.new" "$SHARE/man.new"
+podman run --rm --entrypoint sh -v "$HERE:/src:ro,z" -v "$SHARE:/out:z" $IMG -c \
+  'python3 /src/deploy/mdlite.py html /out/help.new /src/README.md /src/docs/*.md &&
+   python3 /src/deploy/mdlite.py man /out/man.new /src/README.md /src/docs/*.md' \
+  || die "the documents did not convert (deploy/mdlite.py)"
+rm -rf "$SHARE/help"; mv "$SHARE/help.new" "$SHARE/help"
+MANDIR=${XDG_DATA_HOME:-$HOME/.local/share}/man
+for d in "$SHARE/man.new"/man*; do
+  mkdir -p "$MANDIR/${d##*/}"; rm -f "$MANDIR/${d##*/}"/pod-mail*; cp "$d"/* "$MANDIR/${d##*/}/"
+done
+rm -rf "$SHARE/man.new"
+echo "== manual pages: man pod-mail ($MANDIR)"
 
 # Podman secrets named by password_file = "/run/secrets/<name>" in a config;
 # prints Secret= lines and sets SECRET_ARGS for a trial run.
@@ -242,6 +263,7 @@ Volume=$SITE:/etc/mailhub:z
 Volume=$N-secrets.volume:/var/lib/mailhub/secrets
 Volume=$N-spool.volume:/var/spool/mailhub
 ${DESKTOP:+Volume=$N-desktop-home.volume:/var/lib/mailhub/desktop-home:ro}
+Volume=$SHARE/help:/usr/share/doc/pod-mail/help:ro,z
 PublishPort=$ADMIN:8080
 Environment=MAILHUB_DESKTOP=$DESKTOP
 # for the Mail setup page

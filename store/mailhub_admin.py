@@ -78,6 +78,8 @@ AGENT_MODELS = ("opus", "sonnet", "haiku")
 RULES_ENGINE = os.environ.get("MAILHUB_RULES_ENGINE", "/usr/local/bin/mailhub-rules")
 RULES_SYNC_SECONDS = 10
 MAX_UPLOAD = 4 * 1024 * 1024
+# the documents as HTML (deploy/mdlite.py), mounted by deploy/install.sh
+HELP_DIR = os.environ.get("MAILHUB_HELP_DIR", "/usr/share/doc/pod-mail/help")
 # Google sign-in (OAuth 2.0 for installed apps, loopback redirect, PKCE).
 # The client is the admin's own (Google Cloud console, "Desktop app");
 # its id is in SITE/google.toml, its secret beside the accounts' secrets.
@@ -1368,6 +1370,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             nav += (f'<form method=post action="/logout" class=inline>'
                     f'<input type=hidden name=csrf value="{esc(sess["csrf"])}">'
                     f'<span class=muted>{esc(sess["user"])}</span> <button>Sign out</button></form>')
+        if os.path.isdir(HELP_DIR):
+            nav = f'<a href="/help"{" class=on" if active == "/help" else ""}>Help</a>' + nav
         note = ""
         if sess and sess.get("default_pw") and active != "/password":
             note = ('<div class="msg err">You are signed in with the default password. '
@@ -1380,6 +1384,35 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         f"<title>{esc(title)} - mailhub</title><style>{CSS}</style>"
                         f"<script src='/show-password.js' defer></script></head>"
                         f"<body><header><b>mailhub</b>{nav}</header><main>{note}{body}</main></body></html>")
+
+    def help_page(self, name, sess):
+        """The documents (docs/*.md, made into HTML by deploy/mdlite.py at
+        install): open to anyone who can reach the page, as they are the
+        repository's own."""
+        try:
+            with open(os.path.join(HELP_DIR, "index.json"), encoding="utf-8") as f:
+                index = json.load(f)
+        except (OSError, ValueError):
+            return self.page("Help", "<h1>Help</h1><p>The documents are not installed here "
+                             "(<code>deploy/install.sh</code> installs them).</p>", sess, "/help", code=404)
+        names = {d["name"]: d for d in index}
+        if not name:
+            rows = "".join(f'<tr><td><a href="/help/{esc(d["name"])}">{esc(d["title"])}</a></td>'
+                           f'<td>{esc(d["description"])}</td><td class=muted>{esc(d["name"])}({esc(d["section"])})</td></tr>'
+                           for d in index)
+            return self.page("Help", "<h1>Help</h1><p>pod-mail's documents, also its manual pages "
+                             f"(<code>man pod-mail</code> on the hub's machine).</p><table>{rows}</table>",
+                             sess, "/help")
+        if name not in names or not re.fullmatch(r"[a-z0-9-]+", name):
+            return self.page("Help", "<h1>Help</h1><p>No such document. <a href=\"/help\">All documents</a></p>",
+                             sess, "/help", code=404)
+        try:
+            with open(os.path.join(HELP_DIR, name + ".html"), encoding="utf-8") as f:
+                body = f.read()
+        except OSError:
+            return self.page("Help", "<h1>Help</h1><p>That document is missing.</p>", sess, "/help", code=404)
+        return self.page(names[name]["title"], f'<p class=muted><a href="/help">Help</a> / {esc(name)}</p>{body}',
+                         sess, "/help")
 
     def flash(self, path, kind, text, **extra):
         q = urllib.parse.urlencode({**extra, "k": kind, "m": text})
@@ -1418,6 +1451,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.first_admin_page(self.query().get("token", ""))
         if path == "/ssh-signin":
             return self.ssh_signin()
+        if path == "/help" or path.startswith("/help/"):
+            return self.help_page(path[len("/help/"):] if path.startswith("/help/") else "", sess)
         if not sess and self.app.site.signin_opts()["trust_desktop"] and self.from_desktop() \
                 and not (path == "/login" and self.query().get("out")):
             # the desktop is trusted: its way in was a desktop ssh key
