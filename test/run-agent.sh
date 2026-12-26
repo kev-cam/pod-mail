@@ -15,7 +15,7 @@ ok()  { echo "PASS  $*"; }
 bad() { echo "FAIL  $*"; fail=1; }
 
 cleanup() {
-  podman rm -f -t 2 $P-desktop $P-store >/dev/null 2>&1
+  podman rm -f -v -t 2 $P-desktop $P-store >/dev/null 2>&1
   podman volume rm -f $P-spool $P-home >/dev/null 2>&1
   podman network rm -f $NET >/dev/null 2>&1
   [ -n "${T:-}" ] && rm -rf "$T"

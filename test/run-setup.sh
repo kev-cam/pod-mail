@@ -11,7 +11,7 @@ P=mhs
 KEEP=${KEEP:-0}
 
 cleanup() {
-  podman rm -f -t 2 $P-store $P-admin >/dev/null 2>&1
+  podman rm -f -v -t 2 $P-store $P-admin >/dev/null 2>&1
   podman network rm -f $NET >/dev/null 2>&1
   [ -n "${T:-}" ] && rm -rf "$T"
 }
@@ -41,7 +41,7 @@ def ok(c, what):
 
 def start(site):
     subprocess.run(["bash", "-c", f"""
-      podman rm -f -t 2 {P}-store {P}-admin >/dev/null 2>&1
+      podman rm -f -v -t 2 {P}-store {P}-admin >/dev/null 2>&1
       podman run -d --name {P}-store --network mailhub-setup -v {T}/{site}:/etc/mailhub:z -p 127.0.0.1:10146:143 localhost/mailhub-store:dev >/dev/null
       podman run -d --name {P}-admin --network mailhub-setup -v {T}/{site}:/etc/mailhub:z -p 127.0.0.1:10181:8080 localhost/mailhub-store:dev admin >/dev/null
       sleep 4"""], check=True)

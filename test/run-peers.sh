@@ -13,7 +13,7 @@ ok()   { echo "PASS  $*"; }
 bad()  { echo "FAIL  $*"; fail=1; }
 
 cleanup() {
-  podman rm -f -t 1 $P-psA $P-psB $P-hubA $P-hubB $P-nas3 >/dev/null 2>&1
+  podman rm -f -v -t 1 $P-psA $P-psB $P-hubA $P-hubB $P-nas3 >/dev/null 2>&1
   podman volume rm -f $P-mailA $P-mailB >/dev/null 2>&1
   podman secret rm $P-doveadm $P-nas3pw >/dev/null 2>&1
   podman network rm -f $NET >/dev/null 2>&1

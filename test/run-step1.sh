@@ -12,7 +12,7 @@ ok()   { echo "PASS  $*"; }
 bad()  { echo "FAIL  $*"; fail=1; }
 
 cleanup() {
-  podman rm -f -t 2 $P-fetch $P-store $P-upstream >/dev/null 2>&1
+  podman rm -f -v -t 2 $P-fetch $P-store $P-upstream >/dev/null 2>&1
   podman volume rm -f $P-mail $P-state >/dev/null 2>&1
   podman secret rm $P-alice >/dev/null 2>&1
   podman network rm -f $NET >/dev/null 2>&1

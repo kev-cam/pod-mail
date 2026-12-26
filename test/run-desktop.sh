@@ -14,7 +14,7 @@ ok()  { echo "PASS  $*"; }
 bad() { echo "FAIL  $*"; fail=1; }
 
 cleanup() {
-  podman rm -f -t 2 $P-client $P-desktop $P-store >/dev/null 2>&1
+  podman rm -f -v -t 2 $P-client $P-desktop $P-store >/dev/null 2>&1
   podman volume rm -f $P-home $P-hostkeys >/dev/null 2>&1
   podman network rm -f $NET >/dev/null 2>&1
   [ -n "${T:-}" ] && rm -rf "$T"
@@ -116,7 +116,7 @@ cwins() { podman exec $P-client sh -c 'DISPLAY=:99 XAUTHORITY=$(ls /tmp/xvfb-run
 shown() { cwins 2>/dev/null | grep -i -q 'thunderbird'; }
 wait_for 60 shown && ok "the client is shown Thunderbird's window" \
   || bad "no Thunderbird window at the client: $(cwins 2>&1 | grep '"' | head -8)"
-podman rm -f -t 2 $P-client >/dev/null 2>&1
+podman rm -f -v -t 2 $P-client >/dev/null 2>&1
 
 as key tb 'pkill -x thunderbird || pkill -f /usr/lib/thunderbird/thunderbird' >/dev/null 2>&1
 sleep 3

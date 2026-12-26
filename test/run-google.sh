@@ -12,7 +12,7 @@ P=mhg
 KEEP=${KEEP:-0}
 
 cleanup() {
-  podman rm -f -t 2 $P-store $P-admin $P-fake $P-fetch >/dev/null 2>&1
+  podman rm -f -v -t 2 $P-store $P-admin $P-fake $P-fetch >/dev/null 2>&1
   podman volume rm -f $P-secrets $P-mail $P-state >/dev/null 2>&1
   podman network rm -f $NET >/dev/null 2>&1
   [ -n "${T:-}" ] && rm -rf "$T"

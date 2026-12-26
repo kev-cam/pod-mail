@@ -249,6 +249,8 @@ Environment=MAILHUB_IMAP=$IMAP
 Environment=MAILHUB_IMAPS=$IMAPS
 Environment=MAILHUB_HOST=$HOSTNAME_
 Environment=MAILHUB_FQDN=$FQDN
+# (the image's /srv/mail volume: the admin has no mail, so none)
+PodmanArgs=--image-volume=ignore
 Exec=admin
 
 [Service]

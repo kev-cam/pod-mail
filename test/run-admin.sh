@@ -10,7 +10,7 @@ P=mha
 KEEP=${KEEP:-0}
 
 cleanup() {
-  podman rm -f -t 2 $P-fetch $P-admin $P-store $P-upstream >/dev/null 2>&1
+  podman rm -f -v -t 2 $P-fetch $P-admin $P-store $P-upstream >/dev/null 2>&1
   podman volume rm -f $P-mail $P-state $P-secrets >/dev/null 2>&1
   podman network rm -f $NET >/dev/null 2>&1
   [ -n "${T:-}" ] && rm -rf "$T"

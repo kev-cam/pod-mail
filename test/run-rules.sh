@@ -10,7 +10,7 @@ HERE=$(cd "$(dirname "$0")/.." && pwd)
 P=mhr
 KEEP=${KEEP:-0}
 T=$(mktemp -d); chmod 755 "$T"
-cleanup() { podman rm -f -t 2 $P-store >/dev/null 2>&1; rm -rf "$T"; }
+cleanup() { podman rm -f -v -t 2 $P-store >/dev/null 2>&1; rm -rf "$T"; }
 
 # rules as Thunderbird writes them (FiltaQuilla's included); made up for the test
 cat > "$T/rules.dat" <<'RULES'
@@ -133,7 +133,7 @@ ok()  { echo "PASS  $*"; }
 bad() { echo "FAIL  $*"; fail=1; }
 echo "== store"
 podman build -q -t localhost/mailhub-store:dev "$HERE/store" >/dev/null || exit 1
-podman rm -f -t 2 $P-store >/dev/null 2>&1
+podman rm -f -v -t 2 $P-store >/dev/null 2>&1
 [ "$KEEP" = 1 ] || trap cleanup EXIT
 mkdir -p "$T/hub/rules"
 printf 'kc:{PLAIN}%s:5000:5000::/srv/mail/kc::\n' "$(head -c 12 /dev/urandom | base64)" > "$T/hub/users"
