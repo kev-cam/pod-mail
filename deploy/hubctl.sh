@@ -5,6 +5,8 @@
 #   NAME-backup.timer -> hubctl.sh backup     the nightly backup
 #   NAME-ctl.path     -> hubctl.sh requests   what the admin service asks for
 #                        (files in ctl/requests/, checked by mailhub-backup)
+#   NAME-drill.timer  -> hubctl.sh drill      monthly: each destination's newest
+#                        snapshot restored into a scratch directory and checked
 #   NAME-standby.timer -> hubctl.sh standby   (a hub with a vault) restore the
 #                        newest snapshot of the hub it is a standby of
 # The work is done in the mailhub-backup image, with the hub's volumes
@@ -13,7 +15,7 @@
 # is on hold (SITE/hold: after a restore) the desktop is not started (its
 # unit's ExecCondition); "resume" lifts the hold and starts it.
 #
-#   hubctl.sh backup | requests | standby | run ARGS...
+#   hubctl.sh backup | requests | drill | standby | run ARGS...
 set -u
 ME=$(cd "$(dirname "$0")" && pwd)
 . "$ME/hubctl.env"       # N SITE SHARE BIMG VOLS BACKUP_DIRS UNITS VAULT
@@ -92,7 +94,7 @@ do_requests() {
     action=$(run_backup 0 request-action "/ctl/requests/.work/${f##*/}" 2>/dev/null | tail -1)
     case "$action" in
       backup) do_backup "$f";;
-      snapshots|check|verify) run_backup 0 request "/ctl/requests/.work/${f##*/}";;
+      snapshots|check|verify|drill) run_backup 0 request "/ctl/requests/.work/${f##*/}";;
       restore) do_restore "$f";;
       resume) do_resume;;
       pair) run_backup secrets request "/ctl/requests/.work/${f##*/}";;
@@ -151,6 +153,7 @@ case "${1:-}" in
   backup) do_backup;;
   requests) do_requests;;
   standby) do_standby;;
+  drill) run_backup 0 drill;;
   run) shift; run_backup 0 "$@";;
-  *) echo "usage: hubctl.sh backup | requests | standby | run ARGS..." >&2; exit 2;;
+  *) echo "usage: hubctl.sh backup | requests | drill | standby | run ARGS..." >&2; exit 2;;
 esac

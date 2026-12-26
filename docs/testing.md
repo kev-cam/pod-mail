@@ -141,8 +141,8 @@ a day and shown on every page, the nightly timer set.
 
     bash test/run-restore.sh      # restoring, end to end
 
-The same hub, with a local destination: the first page offered, two
-backups with the mail and the desktop changed between them, the first
+The same hub, with a local destination: the first page offered, a
+restore drill (Drill), two backups with the mail and the desktop changed between them, the first
 restored from the Backup page; then the hub removed altogether, installed
 again from nothing and restored from the first page (the snapshot taken
 before the first restore: the restore undone). Checks: the mail, the

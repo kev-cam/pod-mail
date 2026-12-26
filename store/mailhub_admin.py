@@ -1808,6 +1808,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                   "/backup/run": lambda: self.backup_action("run", f, sess),
                   "/backup/snapshots": lambda: self.backup_action("snapshots", f, sess),
                   "/backup/check": lambda: self.backup_action("check", f, sess),
+                  "/backup/drill": lambda: self.backup_action("drill", f, sess),
                   "/backup/toggle": lambda: self.backup_action("toggle", f, sess),
                   "/backup/remove": lambda: self.backup_action("remove", f, sess),
                   "/backup/restore": lambda: self.backup_restore(f, sess),
@@ -3214,6 +3215,8 @@ each account is added with its own password here, which the fetcher keeps.</p>
             if not d.get("enabled", True):
                 continue
             s = st.get(d["name"], {})
+            if s.get("drill_error"):
+                out.append(f"{d['name']}: the restore drill failed")
             if s.get("last_error"):
                 out.append(f"{d['name']}: the last backup failed")
             elif time.time() - (s.get("last_ok") or s.get("verified") or s.get("added", time.time())) > BACKUP_STALE:
@@ -3268,6 +3271,12 @@ each account is added with its own password here, which the fetcher keeps.</p>
                 state = "ready; no backup yet"
             else:
                 state = "<span class=muted>not checked yet</span>"
+            if s.get("drill_error"):
+                state += f'<br><span class=err>restore drill failed: {esc(s["drill_error"])}</span>'
+            elif s.get("last_drill_ok"):
+                state += (f'<br><span class=muted>restore drill {esc(since(s["last_drill_ok"]))}: snapshot '
+                          f'{esc(s.get("drill_snapshot", ""))}, {s.get("drill_messages", 0)} messages '
+                          f'(the hub had {s.get("drill_live", 0)})</span>')
             if s.get("last_check_error"):
                 state += f'<br><span class=err>check failed: {esc(s["last_check_error"])}</span>'
             elif s.get("last_check_ok"):
@@ -3279,7 +3288,7 @@ each account is added with its own password here, which the fetcher keeps.</p>
                 return (f'<form method=post action="/backup/{action}" class=inline><input type=hidden name=csrf '
                         f'value="{csrf}"><input type=hidden name=name value="{esc(n)}">{extra}<button>{label}</button></form>')
             acts = (button("run", "Back up now") + " " + button("snapshots", "Snapshots") + " " +
-                    button("check", "Check") + " " +
+                    button("check", "Check") + " " + button("drill", "Drill") + " " +
                     button("toggle", "Turn off" if d.get("enabled", True) else "Turn on") + " " +
                     button("remove", "Remove", '<label class=inline><input type=checkbox name=confirm value=yes> sure</label> '))
             if d.get("kind") == "hub" and d.get("mode") == "mirror":
@@ -3575,6 +3584,10 @@ hub's backups and restores each one, on hold, ready to take over (Promote). On t
         if action == "check":
             self.backup_request("check", name)
             return self.flash("/backup", "ok", f"Checking {name} (a part of its data)…")
+        if action == "drill":
+            self.backup_request("drill", name)
+            return self.flash("/backup", "ok", f"Restore drill of {name}: its newest snapshot is restored "
+                              "into a scratch directory, not the hub, and checked…")
         if action == "toggle":
             try:
                 on = site.toggle_backup_destination(name)

@@ -15,6 +15,8 @@ Run by deploy/hubctl.sh in the mailhub-backup image, with
     mailhub-backup snapshots DEST         list a destination's snapshots (into /ctl)
     mailhub-backup check DEST [--full]    verify a repository (a part of the data, or all of it)
     mailhub-backup verify DEST            reach the repository, making it if it is new
+    mailhub-backup drill [DEST...]        restore each one's newest snapshot into a scratch
+                                          directory (not the hub) and check it
     mailhub-backup restore DEST SNAP      restore a snapshot into /vol and /site (both read-write)
     mailhub-backup request FILE           carry out one request from the admin service
     mailhub-backup request-action FILE    print what a request asks for (for hubctl), or "invalid"
@@ -343,6 +345,63 @@ def verify(name):
         return 1
 
 
+def count_messages(mail):
+    """messages in the Maildirs under a mail volume (cur/ and new/ of every folder)"""
+    n = 0
+    for root, dirs, files in os.walk(mail):
+        if os.path.basename(root) in ("cur", "new"):
+            n += len(files)
+            dirs[:] = []
+    return n
+
+
+def drill(names=None):
+    """the restore drill: each destination's newest snapshot restored into a
+    scratch directory (never into the hub) and checked: the mail, the site
+    and the manifest are there, and its messages are counted beside the
+    hub's own"""
+    if standby():
+        return 0
+    dests = destinations()
+    todo = [n for n in (names or dests) if n in dests and (names or dests[n].get("enabled", True))]
+    failed = 0
+    for n in todo:
+        stage = "/drill-stage"
+        set_status(n, running="drill", started=now())
+        try:
+            repo = Repo(n, dests[n])
+            snaps = [x for x in json.loads(repo.run("snapshots", "--json").stdout or "[]")
+                     if "before-restore" not in (x.get("tags") or [])]
+            if not snaps:
+                raise RuntimeError("no snapshot to try")
+            last = max(snaps, key=lambda x: x.get("time", ""))
+            sid = last.get("short_id") or last["id"][:8]
+            os.makedirs(stage, exist_ok=True)
+            subprocess.run(["find", stage, "-mindepth", "1", "-delete"], check=True)
+            t0 = time.time()
+            repo.run("restore", sid, "--target", stage)
+            missing = [p for p in ("vol/mail", "site/users", "meta/manifest.json")
+                       if not os.path.exists(os.path.join(stage, p))]
+            if missing:
+                raise RuntimeError(f"the snapshot {sid} has no {', '.join(missing)}")
+            got = count_messages(os.path.join(stage, "vol", "mail"))
+            live = count_messages(os.path.join(VOL, "mail"))
+            if live and not got:
+                raise RuntimeError(f"the snapshot {sid} has no messages (the hub has {live})")
+            set_status(n, running="", last_drill_ok=now(), drill_snapshot=sid, drill_messages=got,
+                       drill_live=live, drill_seconds=round(time.time() - t0), drill_error="")
+            log(f"restore drill of {n}: snapshot {sid} restored in {round(time.time() - t0)} s, "
+                f"{got} messages (the hub has {live} now)")
+        except Exception as e:      # noqa: BLE001
+            failed += 1
+            set_status(n, running="", drill_error=str(e)[:500], drill_error_at=now())
+            log(f"restore drill of {n} FAILED: {e}")
+        finally:
+            subprocess.run(["find", stage, "-mindepth", "1", "-delete"], check=False)
+    notify()
+    return 1 if failed else 0
+
+
 HOLD = os.path.join(SITE, "hold")
 # work the desktop would carry out, which the old hub may have done since
 QUEUES = ["send", "send/active", "agent/queue", "expand/queue", "act/queue"]
@@ -650,7 +709,7 @@ def standby_restore(snap):
 
 # --- requests from the admin service (files in /ctl/requests)
 
-ACTIONS = {"backup", "snapshots", "check", "verify", "restore", "resume", "pair", "standby"}
+ACTIONS = {"backup", "snapshots", "check", "verify", "restore", "resume", "pair", "standby", "drill"}
 
 
 def parse_request(path):
@@ -695,6 +754,8 @@ def request(path):
         return check(dest)
     if action == "verify":
         return verify(dest)
+    if action == "drill":
+        return drill([dest])
     if action in ("resume", "standby"):
         return 0            # (hubctl does these)
     if action == "pair":
@@ -727,6 +788,8 @@ def notify():
             continue
         s = st.get("destinations", {}).get(n, {})
         last = s.get("last_ok", 0)
+        if s.get("drill_error"):
+            problems.append(f"{n}: the restore drill failed: {s['drill_error']}")
         if s.get("last_error"):
             problems.append(f"{n}: the last backup failed: {s['last_error']}")
         elif now() - (last or s.get("verified") or now()) > STALE:
@@ -782,6 +845,8 @@ def main(argv):
         return check(args[0], "--full" in args)
     if cmd == "verify" and len(args) == 1:
         return verify(args[0])
+    if cmd == "drill":
+        return drill(args or None)
     if cmd == "restore" and len(args) == 2:
         return restore(*args)
     if cmd == "request" and len(args) == 1:

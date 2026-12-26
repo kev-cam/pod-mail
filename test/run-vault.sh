@@ -22,7 +22,7 @@ DATA=${XDG_DATA_HOME:-$HOME/.local/share}/pod-mail
 
 uninstall() { # name
   local N=$1
-  systemctl --user disable -q --now $N-backup.timer $N-ctl.path $N-standby.timer 2>/dev/null
+  systemctl --user disable -q --now $N-backup.timer $N-drill.timer $N-ctl.path $N-standby.timer 2>/dev/null
   systemctl --user stop $N-admin $N-fetch $N-store $N-vault 2>/dev/null
   rm -f "$Q"/$N.network "$Q"/$N-*.volume "$Q"/$N-*.container "$SD"/$N-*
   systemctl --user daemon-reload

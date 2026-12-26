@@ -536,6 +536,29 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 EOF
+cat > "$SD/$N-drill.service" <<EOF
+# pod-mail restore drill (written by deploy/install.sh)
+[Unit]
+Description=pod-mail restore drill ($N)
+After=$N-store.service
+
+[Service]
+Type=oneshot
+ExecStart=$SHARE/hubctl.sh drill
+EOF
+cat > "$SD/$N-drill.timer" <<EOF
+# pod-mail monthly restore drill (written by deploy/install.sh)
+[Unit]
+Description=pod-mail monthly restore drill ($N)
+
+[Timer]
+OnCalendar=*-*-01 $BACKUP_TIME:00
+RandomizedDelaySec=2h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
 cat > "$SD/$N-ctl.service" <<EOF
 # pod-mail: what the admin service asks of the host (written by deploy/install.sh)
 [Unit]
@@ -586,7 +609,7 @@ else
 fi
 
 systemctl --user daemon-reload
-systemctl --user enable -q --now $N-backup.timer $N-ctl.path ${VAULT_PUB:+$N-standby.timer}
+systemctl --user enable -q --now $N-backup.timer $N-drill.timer $N-ctl.path ${VAULT_PUB:+$N-standby.timer}
 echo "== units: $units (in $Q)"
 if [ "$START" = --start ]; then
   # systemd remembers a network/volume unit as done even if the network or

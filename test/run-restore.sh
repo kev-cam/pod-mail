@@ -8,7 +8,8 @@
 #     site directory: signed in as admin/admin, the first page's "Restored
 #     from a backup", and the snapshot taken before the restore in 2 chosen
 #     (the hub as it was before it: the restore undone) and restored.
-# Checks: the mail, the desktop's home and its ssh host key as they were in
+# Checks: the restore drill (Drill: the snapshot restored aside, not into
+# the hub); the mail, the desktop's home and its ssh host key as they were in
 # the snapshot; the hub on hold (no fetching, the desktop off, its queued
 # work set aside) until Resume; a snapshot of the hub as it was taken first,
 # not pruned with the daily ones; the site directory as it was kept aside;
@@ -26,7 +27,7 @@ Q=${XDG_CONFIG_HOME:-$HOME/.config}/containers/systemd
 SD=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
 
 uninstall() {
-  systemctl --user disable -q --now $N-backup.timer $N-ctl.path 2>/dev/null
+  systemctl --user disable -q --now $N-backup.timer $N-drill.timer $N-ctl.path 2>/dev/null
   systemctl --user stop $N-desktop $N-admin $N-fetch $N-store 2>/dev/null
   rm -f "$Q"/$N.network "$Q"/$N-*.volume "$Q"/$N-*.container "$SD"/$N-*
   systemctl --user daemon-reload
@@ -165,6 +166,13 @@ s, _, d = req("POST", "/backup/add", {"kind": "local", "name": "disk", "dir": T 
 ok(wait(lambda: status("disk").get("verified")), "a local destination")
 s1 = backup()
 ok(bool(s1), f"the first backup ({s1})")
+req("POST", "/backup/drill", {"name": "disk"})
+ok(wait(lambda: status("disk").get("last_drill_ok") and status("disk").get("drill_snapshot") == s1)
+   and status("disk").get("drill_messages") == 3 and status("disk").get("drill_live") == 3,
+   f"Drill: the newest snapshot restored aside and checked, 3 messages ({status('disk').get('drill_error', '')})")
+s, _, d = req("GET", "/backup")
+ok("restore drill" in d and "3 messages" in d, "the Backup page shows the drill")
+ok(imap_count("kc", PW) == 3, "the drill left the hub as it was")
 sh("systemctl", "--user", "start", f"{N}-desktop")
 m = imaplib.IMAP4("127.0.0.1", 10163); m.login("kc", PW); m.select("INBOX")
 m.store("1", "+FLAGS", "\\Deleted"); m.expunge(); m.logout()

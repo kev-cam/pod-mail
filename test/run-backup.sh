@@ -22,7 +22,7 @@ Q=${XDG_CONFIG_HOME:-$HOME/.config}/containers/systemd
 SD=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
 
 cleanup() {
-  systemctl --user disable -q --now $N-backup.timer $N-ctl.path 2>/dev/null
+  systemctl --user disable -q --now $N-backup.timer $N-drill.timer $N-ctl.path 2>/dev/null
   systemctl --user stop $N-desktop $N-admin $N-fetch $N-store 2>/dev/null
   rm -f "$Q"/$N.network "$Q"/$N-*.volume "$Q"/$N-*.container "$SD"/$N-*
   systemctl --user daemon-reload

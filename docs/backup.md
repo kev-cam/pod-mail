@@ -76,6 +76,17 @@ off** and **Remove** (the backups already made stay where they are). While
 a destination fails, or has had no backup for two days, every admin page
 says so and the admins are mailed once a day, in their hub INBOX.
 
+## The restore drill
+
+On the first of each month (at the backup time, within two hours), and
+whenever **Drill** is pressed, each destination's newest snapshot is
+restored into a scratch directory, never into the hub, and checked: the
+mail, the site directory and the manifest are in it, and its messages are
+counted beside the hub's own. The Backup page shows the last drill; a
+failed one is shown on every page and mailed to the admins, as a failed
+backup is. The scratch copy is removed afterwards (it needs room for one
+copy of the hub, for a while).
+
 ## Restoring
 
 A snapshot can be restored in two places:
