@@ -57,6 +57,9 @@
 #                          SITE/cdp, not a network.
 #   MAILHUB_NAME           prefix for units, containers and volumes (default mailhub)
 #   MAILHUB_IMAGE_TAG      tag of the images built and run (default latest)
+#   MAILHUB_BACKUP_TIME    when the nightly backup runs (default 03:30, local time)
+#   MAILHUB_BACKUP_DIRS    host directories (a second disk, a share) that backups
+#                          may be kept in, colon-separated (default none)
 #
 # It also installs the documents (docs/) as manual pages in ~/.local/share/man
 # (man pod-mail) and as the admin interface's Help.
@@ -95,7 +98,11 @@ TAG=${MAILHUB_IMAGE_TAG:-latest}
 IMG=localhost/mailhub-store:$TAG
 FIMG=localhost/mailhub-fetch:$TAG
 DIMG=localhost/mailhub-desktop:$TAG
-SHARE=${XDG_DATA_HOME:-$HOME/.local/share}/pod-mail
+BIMG=localhost/mailhub-backup:$TAG
+BACKUP_TIME=${MAILHUB_BACKUP_TIME:-03:30}
+BACKUP_DIRS=${MAILHUB_BACKUP_DIRS:-}
+SHARE=${XDG_DATA_HOME:-$HOME/.local/share}/pod-mail/$N
+rm -rf "${SHARE%/*}/help"     # (where the documents were before each hub had its own)
 DESKTOP=${MAILHUB_DESKTOP_PUBLISH-127.0.0.1:2222}
 Q=${XDG_CONFIG_HOME:-$HOME/.config}/containers/systemd
 die() { echo "install: $*" >&2; exit 1; }
@@ -136,6 +143,7 @@ for f in peers.toml fetch.toml; do [ -f "$SITE/$f" ] && chmod 644 "$SITE/$f"; do
 echo "== build $IMG $FIMG"
 podman build -q -t $IMG "$HERE/store" >/dev/null
 podman build -q -t $FIMG "$HERE/fetcher" >/dev/null
+podman build -q -t $BIMG "$HERE/backup" >/dev/null
 
 # the documents: manual pages, and HTML for the admin interface's Help
 # (made in the store image, which has Python; the host needs none)
@@ -264,6 +272,9 @@ Volume=$N-secrets.volume:/var/lib/mailhub/secrets
 Volume=$N-spool.volume:/var/spool/mailhub
 ${DESKTOP:+Volume=$N-desktop-home.volume:/var/lib/mailhub/desktop-home:ro}
 Volume=$SHARE/help:/usr/share/doc/pod-mail/help:ro,z
+Volume=$SHARE/ctl:/var/lib/mailhub/ctl:z
+Environment=MAILHUB_BACKUP_TIME=$BACKUP_TIME
+Environment=MAILHUB_BACKUP_DIRS=$BACKUP_DIRS
 PublishPort=$ADMIN:8080
 Environment=MAILHUB_DESKTOP=$DESKTOP
 # for the Mail setup page
@@ -420,7 +431,80 @@ else
   rm -f "$Q/$N-peersync.container"
 fi
 
+# --- backups: the host's side (deploy/hubctl.sh), a nightly timer, and a path
+# unit for what the admin service asks for (files in SHARE/ctl/requests)
+echo "$BACKUP_TIME" | grep -Eq '^[0-2][0-9]:[0-5][0-9]$' || die "MAILHUB_BACKUP_TIME: HH:MM"
+IFS=: read -r -a bdirs <<< "$BACKUP_DIRS"
+for d in "${bdirs[@]}"; do
+  case "$d" in /*) [ -d "$d" ] && [ -w "$d" ] || die "MAILHUB_BACKUP_DIRS: $d is not a directory you can write";;
+               "") ;; *) die "MAILHUB_BACKUP_DIRS: $d is not an absolute path";; esac
+done
+mkdir -p -m 700 "$SHARE/ctl/requests" "$SHARE/cache"
+install -m 755 "$HERE/deploy/hubctl.sh" "$SHARE/hubctl.sh"
+bvols="mail secrets fetch-state spool${DESKTOP:+ desktop-home desktop-hostkeys}"
+{ printf 'N=%q\nSITE=%q\nSHARE=%q\nBIMG=%q\nBACKUP_DIRS=%q\n' "$N" "$SITE" "$SHARE" "$BIMG" "$BACKUP_DIRS"
+  printf 'VOLS=%q\nUNITS=%q\n' "$bvols" "$units"; } > "$SHARE/hubctl.env"
+# what was installed, kept with each backup: to rebuild a hub as it was
+jstr() { printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')"; }
+commit=$(git -C "$HERE" rev-parse HEAD 2>/dev/null || echo unknown)
+[ -n "$(git -C "$HERE" status --porcelain 2>/dev/null)" ] && commit="$commit-dirty"
+{ echo "{"
+  echo " \"pod_mail_commit\": $(jstr "$commit"),"
+  echo " \"tightvnc_ref\": $(jstr "$(sed -n 's/^ARG TIGHTVNC_REF=//p' "$HERE/desktop/Containerfile")"),"
+  echo " \"hub\": $(jstr "$N"), \"host\": $(jstr "$HOSTNAME_"), \"installed\": $(jstr "$(date -u +%Y-%m-%dT%H:%M:%SZ)"),"
+  echo " \"settings\": {\"MAILHUB_IMAP_PUBLISH\": $(jstr "$IMAP"), \"MAILHUB_IMAPS_PUBLISH\": $(jstr "$IMAPS"),"
+  echo "  \"MAILHUB_ADMIN_PUBLISH\": $(jstr "$ADMIN"), \"MAILHUB_DESKTOP_PUBLISH\": $(jstr "$DESKTOP"),"
+  echo "  \"MAILHUB_BACKUP_TIME\": $(jstr "$BACKUP_TIME"), \"MAILHUB_BACKUP_DIRS\": $(jstr "$BACKUP_DIRS")}"
+  echo "}"; } > "$SHARE/manifest.json"
+SD=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
+mkdir -p "$SD"
+cat > "$SD/$N-backup.service" <<EOF
+# pod-mail nightly backup (written by deploy/install.sh)
+[Unit]
+Description=pod-mail backup ($N)
+After=$N-store.service
+
+[Service]
+Type=oneshot
+ExecStart=$SHARE/hubctl.sh backup
+EOF
+cat > "$SD/$N-backup.timer" <<EOF
+# pod-mail nightly backup (written by deploy/install.sh)
+[Unit]
+Description=pod-mail nightly backup ($N)
+
+[Timer]
+OnCalendar=*-*-* $BACKUP_TIME:00
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+cat > "$SD/$N-ctl.service" <<EOF
+# pod-mail: what the admin service asks of the host (written by deploy/install.sh)
+[Unit]
+Description=pod-mail host requests ($N)
+
+[Service]
+Type=oneshot
+ExecStart=$SHARE/hubctl.sh requests
+EOF
+cat > "$SD/$N-ctl.path" <<EOF
+# pod-mail: what the admin service asks of the host (written by deploy/install.sh)
+[Unit]
+Description=pod-mail host requests ($N)
+
+[Path]
+PathExistsGlob=$SHARE/ctl/requests/*.json
+Unit=$N-ctl.service
+
+[Install]
+WantedBy=default.target
+EOF
+
 systemctl --user daemon-reload
+systemctl --user enable -q --now $N-backup.timer $N-ctl.path
 echo "== units: $units (in $Q)"
 if [ "$START" = --start ]; then
   # systemd remembers a network/volume unit as done even if the network or

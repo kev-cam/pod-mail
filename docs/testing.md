@@ -126,6 +126,19 @@ Xpra client attaching over ssh and being shown Thunderbird's window;
 Thunderbird restarting after it is closed; host key and profile kept across
 a restart.
 
+    bash test/run-backup.sh       # backups, end to end
+
+A hub installed with `deploy/install.sh` beside any other (`MAILHUB_NAME=mhbk`,
+ports of its own, images tagged `dev`), and an S3 server (rclone's) whose
+certificate is signed by a CA of its own. Through the admin pages: a local
+destination and an S3 one, Back up now, Snapshots, Check, Remove. Checks:
+the repositories made, the snapshot holding the mail, the site and the
+manifest but not the caches or the setup key, the desktop running again
+afterwards, bad requests refused, no password in a log, status or site
+file, the secrets 0400 and root's, a stale backup mailed to the admins once
+a day and shown on every page, the nightly timer set.
+`MHBK_DESKTOP=` (empty) leaves the desktop out.
+
     bash test/run-docs.sh         # the documents
 
 The documents converted in the store image as `deploy/install.sh` does it.

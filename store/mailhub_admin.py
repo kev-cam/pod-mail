@@ -80,6 +80,10 @@ RULES_SYNC_SECONDS = 10
 MAX_UPLOAD = 4 * 1024 * 1024
 # the documents as HTML (deploy/mdlite.py), mounted by deploy/install.sh
 HELP_DIR = os.environ.get("MAILHUB_HELP_DIR", "/usr/share/doc/pod-mail/help")
+# requests to the host's side of backups (deploy/hubctl.sh), and what it reports
+CTL_DIR = os.environ.get("MAILHUB_CTL", "/var/lib/mailhub/ctl")
+BACKUP_STALE = 2 * 86400
+BACKUP_NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 # Google sign-in (OAuth 2.0 for installed apps, loopback redirect, PKCE).
 # The client is the admin's own (Google Cloud console, "Desktop app");
 # its id is in SITE/google.toml, its secret beside the accounts' secrets.
@@ -258,6 +262,104 @@ class Site:
         cfg.setdefault("auth_uri", GOOGLE_AUTH_URI)
         cfg.setdefault("token_uri", GOOGLE_TOKEN_URI)
         return cfg
+
+    # --- backup.toml: the backup destinations (their secrets in the secrets volume,
+    # readable only by the backup container, uid 0)
+    def backup_destinations(self):
+        try:
+            with open(os.path.join(self.root, "backup.toml"), "rb") as f:
+                ds = tomllib.load(f).get("destination", [])
+        except (FileNotFoundError, tomllib.TOMLDecodeError):
+            return []
+        return [d for d in ds if isinstance(d, dict) and BACKUP_NAME_RE.fullmatch(str(d.get("name", "")))]
+
+    @staticmethod
+    def backup_where(d):
+        if d.get("kind") == "s3":
+            return f"{d.get('url', '')}/{d.get('bucket', '')}" + (f"/{d['prefix']}" if d.get("prefix") else "")
+        if d.get("kind") == "local":
+            return f"{d.get('dir', '')}/{d.get('sub', '')}"
+        return f"hub {d.get('host', '')}:{d.get('port', '')}"
+
+    def write_backup_toml(self, ds):
+        keys = ("name", "kind", "enabled", "url", "bucket", "prefix", "region", "dir", "sub", "host", "port", "user", "mode")
+        text = ("# pod-mail backup destinations (written by mailhub-admin: Backup); their passwords\n"
+                "# and keys are in the secrets volume\n")
+        for d in ds:
+            text += "\n[[destination]]\n" + "".join(f"{k} = {toml_value(d[k])}\n" for k in keys if k in d)
+        self.write_atomic(os.path.join(self.root, "backup.toml"), text)
+
+    def write_backup_secret(self, name, what, value):
+        os.makedirs(self.secrets, exist_ok=True)
+        self.write_atomic(self.secret_path(f"backup-{name}.{what}"), value, mode=0o400, uid=0)
+
+    def save_backup_destination(self, f, password):
+        name = f.get("name", "").strip().lower()
+        kind = f.get("kind", "")
+        if not BACKUP_NAME_RE.fullmatch(name):
+            raise ValueError("a destination's name: lower-case letters, digits and -, up to 32")
+        if any(d["name"] == name for d in self.backup_destinations()):
+            raise ValueError(f"there is a destination {name} already")
+        d = {"name": name, "kind": kind, "enabled": True}
+        put = {"password": password}
+        if kind == "s3":
+            url = f.get("url", "").strip().rstrip("/")
+            if not re.fullmatch(r"https://[A-Za-z0-9.-]+(:\d+)?", url):
+                raise ValueError("the endpoint is an https:// address, without a path")
+            bucket = f.get("bucket", "").strip()
+            if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,62}", bucket):
+                raise ValueError("a bucket's name: lower-case letters, digits, . and -")
+            prefix = f.get("prefix", "").strip().strip("/")
+            if prefix and not re.fullmatch(r"[A-Za-z0-9._/-]{1,100}", prefix):
+                raise ValueError("the folder: letters, digits, . _ / -")
+            key_id, secret = f.get("key_id", "").strip(), f.get("secret", "").strip()
+            if not re.fullmatch(r"[A-Za-z0-9+/=_-]{8,128}", key_id) or not secret or len(secret) > 256 \
+                    or re.search(r"\s", secret):
+                raise ValueError("the access key ID and secret are needed")
+            d.update(url=url, bucket=bucket)
+            if prefix:
+                d["prefix"] = prefix
+            put.update({"s3-key-id": key_id, "s3-secret": secret})
+            ca = f.get("ca", "").strip()
+            if ca:
+                if not re.fullmatch(r"(-----BEGIN CERTIFICATE-----[A-Za-z0-9+/=\s]+-----END CERTIFICATE-----\s*)+", ca):
+                    raise ValueError("the CA certificate: PEM, -----BEGIN CERTIFICATE----- ...")
+                put["ca.pem"] = ca + "\n"
+        elif kind == "local":
+            allowed = [x for x in os.environ.get("MAILHUB_BACKUP_DIRS", "").split(":") if x]
+            if f.get("dir") not in allowed:
+                raise ValueError("not a directory backups may use")
+            sub = f.get("sub", "").strip()
+            if not BACKUP_NAME_RE.fullmatch(sub):
+                raise ValueError("the directory's name: lower-case letters, digits and -")
+            d.update(dir=f["dir"], sub=sub)
+        else:
+            raise ValueError("not a kind of destination")
+        with self.lock():
+            for what, value in put.items():
+                self.write_backup_secret(name, what, value)
+            self.write_backup_toml(self.backup_destinations() + [d])
+        return d
+
+    def toggle_backup_destination(self, name):
+        with self.lock():
+            ds = self.backup_destinations()
+            for d in ds:
+                if d["name"] == name:
+                    d["enabled"] = not d.get("enabled", True)
+                    on = d["enabled"]
+            self.write_backup_toml(ds)
+        return on
+
+    def remove_backup_destination(self, name):
+        with self.lock():
+            self.write_backup_toml([d for d in self.backup_destinations() if d["name"] != name])
+            for p in glob.glob(self.secret_path(f"backup-{name}.*")):
+                os.unlink(p)
+        try:
+            os.unlink(os.path.join(CTL_DIR, f"snapshots-{name}.json"))
+        except OSError:
+            pass
 
     def save_google(self, client_id, secret=None):
         path = os.path.join(self.root, "google.toml")
@@ -1150,6 +1252,25 @@ def account_name_for(s, taken):
     return name
 
 
+def since(ts):
+    """'3 hours ago' for a time in seconds"""
+    if not ts:
+        return "never"
+    s = max(0, int(time.time() - ts))
+    for unit, n in (("day", 86400), ("hour", 3600), ("minute", 60)):
+        if s >= n:
+            return f"{s // n} {unit}{'s' * (s // n != 1)} ago"
+    return "just now"
+
+
+def nbytes(n):
+    n = float(n or 0)
+    for unit in ("bytes", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit == "bytes" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
 def esc(v):
     return html.escape(str(v), quote=True)
 
@@ -1366,7 +1487,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if sess:
             nav = "".join(f'<a href="{h}"{" class=on" if active == h else ""}>{t}</a>'
                           for h, t in (("/users", "Users"), ("/accounts", "Accounts"), ("/rules", "Rules"), ("/agent", "Agent"), ("/keys", "Desktop keys"),
-                                       ("/password", "Password")))
+                                       ("/backup", "Backup"), ("/password", "Password")))
             nav += (f'<form method=post action="/logout" class=inline>'
                     f'<input type=hidden name=csrf value="{esc(sess["csrf"])}">'
                     f'<span class=muted>{esc(sess["user"])}</span> <button>Sign out</button></form>')
@@ -1376,6 +1497,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if sess and sess.get("default_pw") and active != "/password":
             note = ('<div class="msg err">You are signed in with the default password. '
                     '<a href="/password">Change it</a>: it must be changed before any mail account fetches.</div>')
+        if sess and not note and active != "/backup":
+            probs = self.backup_problems()
+            if probs:
+                note = (f'<div class="msg err">Backups: {esc("; ".join(probs))}. '
+                        '<a href="/backup">Backup</a></div>')
         if msg:
             kind, text = msg
             note = f'<div class="msg {kind}">{esc(text)}</div>'
@@ -1504,6 +1630,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.rules_page(sess, self.msg_from_query())
         if path == "/agent":
             return self.agent_page(sess, self.msg_from_query())
+        if path == "/backup":
+            return self.backup_page(sess)
         if path == "/agent/jobs":
             return self.jobs_page(sess)
         self.send(404, "not found", "text/plain")
@@ -1553,7 +1681,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                   "/agent/rule-delete": lambda: self.agent_rule_delete(f),
                   "/keys/add": lambda: self.key_add(f),
                   "/keys/signin": lambda: self.signin_save(f, sess),
-                  "/keys/delete": lambda: self.key_delete(f)}
+                  "/keys/delete": lambda: self.key_delete(f),
+                  "/backup/add": lambda: self.backup_add(f, sess),
+                  "/backup/run": lambda: self.backup_action("run", f, sess),
+                  "/backup/snapshots": lambda: self.backup_action("snapshots", f, sess),
+                  "/backup/check": lambda: self.backup_action("check", f, sess),
+                  "/backup/toggle": lambda: self.backup_action("toggle", f, sess),
+                  "/backup/remove": lambda: self.backup_action("remove", f, sess)}
         if path not in routes:
             return self.send(404, "not found", "text/plain")
         return routes[path]()
@@ -2926,6 +3060,219 @@ each account is added with its own password here, which the fetcher keeps.</p>
         self.flash("/accounts", "ok", f"Deleted {name}.")
 
     # --- desktop keys
+    # --- backups (the host's side: deploy/hubctl.sh, the mailhub-backup image)
+    def backup_state(self):
+        """(destinations from backup.toml, status.json's destinations, pending requests)"""
+        dests = self.app.site.backup_destinations()
+        st = {}
+        try:
+            with open(os.path.join(CTL_DIR, "status.json"), encoding="utf-8") as f:
+                st = json.load(f).get("destinations", {})
+        except (OSError, ValueError):
+            pass
+        try:
+            pending = [n for n in os.listdir(os.path.join(CTL_DIR, "requests")) if n.endswith(".json")]
+            pending += os.listdir(os.path.join(CTL_DIR, "requests", ".work"))
+        except OSError:
+            pending = []
+        return dests, st, pending
+
+    def backup_problems(self):
+        dests, st, _ = self.backup_state()
+        out = []
+        for d in dests:
+            if not d.get("enabled", True):
+                continue
+            s = st.get(d["name"], {})
+            if s.get("last_error"):
+                out.append(f"{d['name']}: the last backup failed")
+            elif time.time() - (s.get("last_ok") or s.get("verified") or s.get("added", time.time())) > BACKUP_STALE:
+                out.append(f"{d['name']}: no backup for two days")
+        return out
+
+    def backup_request(self, action, dest="", snapshot=""):
+        d = os.path.join(CTL_DIR, "requests")
+        os.makedirs(d, exist_ok=True)
+        name = f"{time.time():.6f}-{secrets.token_hex(4)}.json"
+        self.app.site.write_atomic(os.path.join(d, name), json.dumps(
+            {"action": action, "destination": dest, "snapshot": snapshot, "at": int(time.time())}))
+
+    def backup_page(self, sess, msg=None, shown_password=None):
+        csrf = esc(sess["csrf"])
+        dests, st, pending = self.backup_state()
+        when = os.environ.get("MAILHUB_BACKUP_TIME", "03:30")
+        ready = os.path.isdir(CTL_DIR) and os.access(CTL_DIR, os.W_OK)
+        body = ["<h1>Backup</h1>",
+                "<p>Every night at about " + esc(when) + " the hub backs up its mail, the outside accounts' "
+                "passwords, what has been fetched, the desktop's Thunderbird and Chromium profiles (not their "
+                "caches), its ssh host keys and the site directory, encrypted with each destination's password "
+                "(<a href=\"/help/pod-mail-backup\">how it works</a>). Kept: the last 7 days, 4 weeks and 12 months.</p>"]
+        if not ready:
+            body.append('<div class="msg err">The host\'s side of backups is not installed here: run '
+                        '<code>deploy/install.sh</code> again.</div>')
+        if shown_password:
+            body.append('<div class="msg ok">The backup password for this destination is<pre>'
+                        f'{esc(shown_password)}</pre>Keep it somewhere outside the hub (a password manager, paper): '
+                        'without it the backups cannot be read. It is not shown again.</div>')
+        if pending:
+            body.append('<meta http-equiv=refresh content=5><p class=muted>Working on it… (this page reloads '
+                        'itself)</p>')
+        rows = ""
+        for d in dests:
+            n = d["name"]
+            s = st.get(n, {})
+            if s.get("running"):
+                state = f"<b>{esc(s['running'])}…</b>"
+            elif s.get("verify_error"):
+                state = f'<span class=err>cannot be used: {esc(s["verify_error"])}</span>'
+            elif s.get("last_error"):
+                state = f'<span class=err>failed {esc(since(s.get("last_error_at", 0)))}: {esc(s["last_error"])}</span>'
+            elif s.get("last_ok"):
+                state = (f'ok, {esc(since(s["last_ok"]))}: {s.get("files", 0)} files, '
+                         f'{esc(nbytes(s.get("bytes", 0)))}, {esc(nbytes(s.get("added", 0)))} new')
+            elif s.get("verified"):
+                state = "ready; no backup yet"
+            else:
+                state = "<span class=muted>not checked yet</span>"
+            if s.get("last_check_error"):
+                state += f'<br><span class=err>check failed: {esc(s["last_check_error"])}</span>'
+            elif s.get("last_check_ok"):
+                state += f'<br><span class=muted>checked {esc(since(s["last_check_ok"]))}</span>'
+            if not d.get("enabled", True):
+                state = "<span class=muted>off</span> " + state
+
+            def button(action, label, extra=""):
+                return (f'<form method=post action="/backup/{action}" class=inline><input type=hidden name=csrf '
+                        f'value="{csrf}"><input type=hidden name=name value="{esc(n)}">{extra}<button>{label}</button></form>')
+            acts = (button("run", "Back up now") + " " + button("snapshots", "Snapshots") + " " +
+                    button("check", "Check") + " " +
+                    button("toggle", "Turn off" if d.get("enabled", True) else "Turn on") + " " +
+                    button("remove", "Remove", '<label class=inline><input type=checkbox name=confirm value=yes> sure</label> '))
+            rows += (f"<tr><td><b>{esc(n)}</b></td><td>{esc(self.app.site.backup_where(d))}</td>"
+                     f"<td>{state}</td><td>{acts}</td></tr>")
+        if rows:
+            body.append("<h2>Destinations</h2><table><tr><th>Name</th><th>Where</th><th>State</th><th></th></tr>"
+                        f"{rows}</table>")
+            if len(dests) > 1:
+                body.append(f'<form method=post action="/backup/run"><input type=hidden name=csrf value="{csrf}">'
+                            '<button>Back up to all now</button></form>')
+        else:
+            body.append('<div class="msg err">No backups yet: add a destination below.</div>')
+        show = self.query().get("show", "")
+        if show and any(d["name"] == show for d in dests):
+            body.append(self.snapshots_html(show, st.get(show, {})))
+        body.append(self.backup_forms(csrf))
+        try:
+            with open(os.path.join(CTL_DIR, "backup.log"), encoding="utf-8") as f:
+                tail = f.read().splitlines()[-25:]
+            body.append(f"<h2>Log</h2><pre>{esc(chr(10).join(tail))}</pre>")
+        except OSError:
+            pass
+        self.page("Backup", "".join(body), sess, "/backup", msg or self.msg_from_query())
+
+    def snapshots_html(self, name, s):
+        try:
+            with open(os.path.join(CTL_DIR, f"snapshots-{name}.json"), encoding="utf-8") as f:
+                snaps = json.load(f)
+        except (OSError, ValueError):
+            if s.get("snapshots_error"):
+                return f'<h2>Snapshots of {esc(name)}</h2><p class=err>{esc(s["snapshots_error"])}</p>'
+            return f"<h2>Snapshots of {esc(name)}</h2><p class=muted>Not listed yet.</p>"
+        rows = "".join(f"<tr><td><code>{esc(x['id'])}</code></td><td>{esc(x['time'].replace('T', ' '))}</td>"
+                       f"<td>{esc(x['host'])}</td><td>{x.get('files') or ''}</td><td>{esc(nbytes(x.get('bytes') or 0))}</td></tr>"
+                       for x in snaps.get("snapshots", []))
+        return (f"<h2>Snapshots of {esc(name)}</h2><p class=muted>Listed {esc(since(snaps.get('at', 0)))}.</p>"
+                f"<table><tr><th>Snapshot</th><th>Taken (UTC)</th><th>Hub</th><th>Files</th><th>Size</th></tr>{rows}</table>")
+
+    def backup_forms(self, csrf):
+        pw = ("<label><span>Backup password</span><input type=password name=password autocomplete=new-password "
+              "minlength=12></label><label><span>Again</span><input type=password name=password2 "
+              "autocomplete=new-password></label><label><span></span><span><input type=checkbox name=generate "
+              "value=yes> make one for me (shown once)</span></label>")
+        out = ["<h2>Add a destination</h2>",
+               "<p>Each destination is a restic repository, encrypted with its own password. Keep the password "
+               "somewhere outside the hub too: it is needed to restore on a new machine.</p>",
+               f"""<h3>Cloudflare R2, or another S3 service</h3>
+<form method=post action="/backup/add"><fieldset><input type=hidden name=csrf value="{csrf}"><input type=hidden name=kind value=s3>
+<label><span>Name</span><input type=text name=name value="r2" pattern="[a-z0-9][a-z0-9-]{{0,31}}"></label>
+<label><span>Endpoint</span><input type=url name=url placeholder="https://ACCOUNT-ID.r2.cloudflarestorage.com"></label>
+<label><span>Bucket</span><input type=text name=bucket placeholder="pod-mail-backup"></label>
+<label><span>Folder in it</span><input type=text name=prefix placeholder="(optional)"></label>
+<label><span>Access key ID</span><input type=text name=key_id autocomplete=off></label>
+<label><span>Secret access key</span><input type=password name=secret autocomplete=off></label>
+<label><span>CA certificate</span><textarea name=ca rows=2 placeholder="only for a private S3 server whose certificate is signed by a CA of its own"></textarea></label>
+{pw}<button>Save and check</button></fieldset></form>
+<p class=muted>For R2: in Cloudflare's dashboard, R2 → Create bucket, then Manage API tokens → Create API token with
+<i>Object Read &amp; Write</i> on that bucket; it shows the access key ID, the secret and the endpoint.</p>"""]
+        allowed = [d for d in os.environ.get("MAILHUB_BACKUP_DIRS", "").split(":") if d]
+        if allowed:
+            opts = "".join(f"<option>{esc(d)}</option>" for d in allowed)
+            out.append(f"""<h3>A directory on the hub's machine</h3>
+<form method=post action="/backup/add"><fieldset><input type=hidden name=csrf value="{csrf}"><input type=hidden name=kind value=local>
+<label><span>Name</span><input type=text name=name value="disk" pattern="[a-z0-9][a-z0-9-]{{0,31}}"></label>
+<label><span>In</span><select name=dir>{opts}</select></label>
+<label><span>Directory</span><input type=text name=sub value="pod-mail" pattern="[a-z0-9][a-z0-9-]{{0,31}}"></label>
+{pw}<button>Save and check</button></fieldset></form>
+<p class=muted>The directories offered are those <code>MAILHUB_BACKUP_DIRS</code> names (to <code>deploy/install.sh</code>):
+a disk or a network share, best not the disk the hub is on.</p>""")
+        else:
+            out.append("<p class=muted>A directory on the hub's machine (a second disk, a network share) can be a "
+                       "destination once <code>deploy/install.sh</code> is given it in <code>MAILHUB_BACKUP_DIRS</code>.</p>")
+        return "".join(out)
+
+    def backup_add(self, f, sess):
+        site = self.app.site
+        try:
+            gen = f.get("generate") == "yes"
+            pw = secrets.token_urlsafe(24) if gen else f.get("password", "")
+            if not gen and pw != f.get("password2", ""):
+                raise ValueError("the two passwords differ")
+            if len(pw) < 12:
+                raise ValueError("the backup password needs at least 12 characters")
+            d = site.save_backup_destination(f, pw)
+        except (ValueError, OSError, tomllib.TOMLDecodeError) as e:
+            return self.backup_page(sess, ("err", str(e)))
+        self.backup_request("verify", d["name"])
+        log.info("backup destination %s (%s) saved by %s", d["name"], d["kind"], sess["user"])
+        return self.backup_page(sess, ("ok", f"Saved {d['name']}; checking that it can be reached…"),
+                                shown_password=pw if gen else None)
+
+    def backup_action(self, action, f, sess):
+        site = self.app.site
+        name = f.get("name", "")
+        names = [d["name"] for d in site.backup_destinations()]
+        if action == "run" and not name:
+            self.backup_request("backup")
+            return self.flash("/backup", "ok", "Backing up to every destination that is on…")
+        if name not in names:
+            return self.flash("/backup", "err", "no such destination")
+        if action == "run":
+            self.backup_request("backup", name)
+            return self.flash("/backup", "ok", f"Backing up to {name}…")
+        if action == "snapshots":
+            self.backup_request("snapshots", name)
+            return self.redirect("/backup?" + urllib.parse.urlencode({"show": name}))
+        if action == "check":
+            self.backup_request("check", name)
+            return self.flash("/backup", "ok", f"Checking {name} (a part of its data)…")
+        if action == "toggle":
+            try:
+                on = site.toggle_backup_destination(name)
+            except (ValueError, OSError) as e:
+                return self.flash("/backup", "err", str(e))
+            return self.flash("/backup", "ok", f"{name} is {'on' if on else 'off'}.")
+        if action == "remove":
+            if f.get("confirm") != "yes":
+                return self.flash("/backup", "err", "tick 'sure' to remove a destination")
+            try:
+                site.remove_backup_destination(name)
+            except (ValueError, OSError) as e:
+                return self.flash("/backup", "err", str(e))
+            log.info("backup destination %s removed by %s", name, sess["user"])
+            return self.flash("/backup", "ok", f"Removed {name}. Its backups are still where they were; "
+                                               "they can be read with its password.")
+        return self.send(404, "not found", "text/plain")
+
     def keys_page(self, sess):
         csrf = esc(sess["csrf"])
         rows = ""

@@ -62,6 +62,11 @@ restored from a backup, or a mirror of another hub
 - `MAILHUB_NAME`: prefix for units, containers and volumes (default `mailhub`).
 - `MAILHUB_IMAGE_TAG`: the tag of the images it builds and runs (default
   `latest`; the tests use their own).
+- `MAILHUB_BACKUP_TIME`: when the nightly backup runs (default `03:30`,
+  local time).
+- `MAILHUB_BACKUP_DIRS`: directories on this machine (a second disk, a
+  network share) that backups may be kept in, colon-separated (default
+  none); see [backup.md](backup.md).
 
 ## Updating
 
@@ -78,6 +83,9 @@ with `MANPATH=~/.local/share/man:`) and as the admin interface's **Help**.
 ## Files
 
 The site directory is described in [site-files.md](site-files.md). The
-services are Quadlet files in `~/.config/containers/systemd/`; the rest of
-the hub's own files (the documents, the backup helper) are in
-`~/.local/share/pod-mail/`.
+services are Quadlet files in `~/.config/containers/systemd/`, and the
+backup timer and the host's request handler (`NAME-backup.timer`,
+`NAME-ctl.path`) are in `~/.config/systemd/user/`. The rest of a hub's own
+files are in `~/.local/share/pod-mail/NAME/`: the documents as Help,
+`hubctl.sh` (the host's side of backups) with its settings, the manifest
+of what was installed, and `ctl/` (requests, status, the backup log).

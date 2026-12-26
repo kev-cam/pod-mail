@@ -56,8 +56,10 @@ the admin pages' **Help**.
 - `fetcher/`: outside IMAP accounts into the store.
 - `desktop/`: Thunderbird, Chromium and the agent's desktop side, in our
   TightVNC (or Xpra), over ssh.
-- `deploy/`: `install.sh`, and `mdlite.py`, which makes the manual pages
-  and the Help pages from these documents.
+- `backup/`: backups and restores (restic), run by `deploy/hubctl.sh`.
+- `deploy/`: `install.sh`; `hubctl.sh`, the host's side of backups; and
+  `mdlite.py`, which makes the manual pages and the Help pages from these
+  documents.
 - `docs/`: these documents; `test/`: the tests.
 
 ## Licence

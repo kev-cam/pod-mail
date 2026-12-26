@@ -30,8 +30,8 @@ hub's configuration; it is mounted as `/etc/mailhub`. Volumes hold the rest.
 - `tls/`: the store's certificate, when IMAP over TLS is published.
 - `google.toml`: the hub's own Google OAuth client ID.
 - `expand-browser`, `cdp/`: link expansion in a browser of yours.
-- `backup.toml`, `ctl/`: backups, and requests to the host
-  ([backup.md](backup.md)).
+- `backup.toml`: the backup destinations ([backup.md](backup.md)); their
+  passwords and keys are in the secrets volume.
 
 Passwords named in `peers.toml` or `fetch.toml` as `/run/secrets/<name>` are
 Podman secrets; create them yourself, for example
