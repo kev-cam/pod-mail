@@ -382,6 +382,9 @@ ${MAILHUB_VNC_GEOMETRY:+Environment=MAILHUB_VNC_GEOMETRY=$MAILHUB_VNC_GEOMETRY}
 
 [Service]
 Restart=always
+# not while the hub is on hold (restored, or a standby): its Thunderbird
+# and agent would fetch and send as the other hub does
+ExecCondition=/bin/sh -c 'test ! -e "$SITE/hold"'
 
 [Install]
 WantedBy=default.target

@@ -139,6 +139,20 @@ file, the secrets 0400 and root's, a stale backup mailed to the admins once
 a day and shown on every page, the nightly timer set.
 `MHBK_DESKTOP=` (empty) leaves the desktop out.
 
+    bash test/run-restore.sh      # restoring, end to end
+
+The same hub, with a local destination: the first page offered, two
+backups with the mail and the desktop changed between them, the first
+restored from the Backup page; then the hub removed altogether, installed
+again from nothing and restored from the first page (the snapshot taken
+before the first restore: the restore undone). Checks: the mail, the
+desktop's home and its ssh host key as they were in the snapshot, the mail
+users' and admins' passwords the old hub's, Restore refused without the
+tick, the hub on hold (no fetching, the desktop off, a job queued for the
+desktop set aside) and saying so on every page until Resume, the snapshot
+before the restore taken and not pruned with the daily ones, the site
+directory as it was kept aside. `KEEP=1` leaves the hub installed.
+
     bash test/run-docs.sh         # the documents
 
 The documents converted in the store image as `deploy/install.sh` does it.

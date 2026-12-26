@@ -265,6 +265,29 @@ class Site:
 
     # --- backup.toml: the backup destinations (their secrets in the secrets volume,
     # readable only by the backup container, uid 0)
+    def hold(self):
+        """SITE/hold, as a dict, while the hub is on hold"""
+        try:
+            with open(os.path.join(self.root, "hold"), encoding="utf-8") as f:
+                h = json.load(f)
+            return h if isinstance(h, dict) else {"reason": "hold"}
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError):
+            return {"reason": "hold"}
+
+    def fresh(self):
+        """a new hub nobody has chosen what to do with yet (the first page offers it)"""
+        if os.path.exists(os.path.join(self.root, "setup", "started")):
+            return False
+        if self.accounts() or self.backup_destinations():
+            return False
+        return set(self.users()) <= set(self.admin_cfg().get("admins", [])) | {DEFAULT_ADMIN}
+
+    def mark_started(self):
+        os.makedirs(os.path.join(self.root, "setup"), mode=0o700, exist_ok=True)
+        self.write_atomic(os.path.join(self.root, "setup", "started"), time.strftime("%Y-%m-%dT%H:%M:%SZ\n", time.gmtime()))
+
     def backup_destinations(self):
         try:
             with open(os.path.join(self.root, "backup.toml"), "rb") as f:
@@ -1497,6 +1520,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if sess and sess.get("default_pw") and active != "/password":
             note = ('<div class="msg err">You are signed in with the default password. '
                     '<a href="/password">Change it</a>: it must be changed before any mail account fetches.</div>')
+        hold = self.app.site.hold() if sess else None
+        if hold:
+            what = {"restored": "restored from a backup", "standby": "a standby mirror"}.get(hold.get("reason"), "on hold")
+            frm = f" (snapshot {hold.get('snapshot', '')} of hub {hold.get('from_hub', '?')} on {hold.get('from_host', '?')})" \
+                if hold.get("reason") == "restored" else ""
+            n = hold.get("set_aside") or 0
+            aside = f" {n} job{'s' * (n != 1)} queued for the desktop {'were' if n != 1 else 'was'} set aside, not done." if n else ""
+            note += (f'<div class="msg err">This hub is on hold: it was {esc(what)}{esc(frm)} {esc(since(hold.get("at", 0)))}. '
+                     f'Fetching from outside accounts, peer sync and the desktop are off, so that it does not do what '
+                     f'another hub may be doing.{esc(aside)} Check it, then '
+                     f'<form method=post action="/hold/resume" class=inline><input type=hidden name=csrf '
+                     f'value="{esc(sess["csrf"])}"><button>Resume</button></form></div>')
         if sess and not note and active != "/backup":
             probs = self.backup_problems()
             if probs:
@@ -1582,7 +1617,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not sess and self.app.site.signin_opts()["trust_desktop"] and self.from_desktop() \
                 and not (path == "/login" and self.query().get("out")):
             # the desktop is trusted: its way in was a desktop ssh key
-            if self.key_signin("the desktop", "/users" if path in ("/", "/login") else self.path):
+            if self.key_signin("the desktop", ("/start" if self.app.site.fresh() else "/users")
+                               if path in ("/", "/login") else self.path):
                 return
         if path == "/login":
             return self.login_page()
@@ -1593,7 +1629,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.must_change(sess):
             return self.redirect("/password")
         if path == "/":
-            return self.redirect("/users")
+            return self.redirect("/start" if self.app.site.fresh() else "/users")
+        if path == "/start":
+            return self.start_page(sess)
         if path == "/users":
             return self.users_page(sess)
         if path == "/users/setup":
@@ -1687,7 +1725,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                   "/backup/snapshots": lambda: self.backup_action("snapshots", f, sess),
                   "/backup/check": lambda: self.backup_action("check", f, sess),
                   "/backup/toggle": lambda: self.backup_action("toggle", f, sess),
-                  "/backup/remove": lambda: self.backup_action("remove", f, sess)}
+                  "/backup/remove": lambda: self.backup_action("remove", f, sess),
+                  "/backup/restore": lambda: self.backup_restore(f, sess),
+                  "/hold/resume": lambda: self.hold_resume(sess),
+                  "/start/new": lambda: self.start_new(sess)}
         if path not in routes:
             return self.send(404, "not found", "text/plain")
         return routes[path]()
@@ -1750,7 +1791,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         cookie = f"mhadmin={sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_SECONDS}"
         if self.app.secure_cookie:
             cookie += "; Secure"
-        self.redirect("/users", [("Set-Cookie", cookie)])
+        self.redirect("/start" if self.app.site.fresh() else "/users", [("Set-Cookie", cookie)])
 
     # --- first admin
     def _setup_token_ok(self, tok):
@@ -1813,7 +1854,7 @@ a mail user (a mail login, never a system account), and signs in here with this 
         if self.app.secure_cookie:
             cookie += "; Secure"
         q = urllib.parse.urlencode({"k": "ok", "m": f"Welcome, {name}: you are this hub's admin."})
-        self.redirect(f"/users?{q}", [("Set-Cookie", cookie)])
+        self.redirect(f"{'/start' if site.fresh() else '/users'}?{q}", [("Set-Cookie", cookie)])
 
     def logout(self, sid):
         self.app.sessions.drop(sid)
@@ -3178,22 +3219,36 @@ each account is added with its own password here, which the fetcher keeps.</p>
             if s.get("snapshots_error"):
                 return f'<h2>Snapshots of {esc(name)}</h2><p class=err>{esc(s["snapshots_error"])}</p>'
             return f"<h2>Snapshots of {esc(name)}</h2><p class=muted>Not listed yet.</p>"
+        csrf = esc(self.session()[1]["csrf"])
         rows = "".join(f"<tr><td><code>{esc(x['id'])}</code></td><td>{esc(x['time'].replace('T', ' '))}</td>"
-                       f"<td>{esc(x['host'])}</td><td>{x.get('files') or ''}</td><td>{esc(nbytes(x.get('bytes') or 0))}</td></tr>"
+                       f"<td>{esc(x['host'])}{' <i>before a restore</i>' if 'before-restore' in x.get('tags', []) else ''}</td>"
+                       f"<td>{x.get('files') or ''}</td><td>{esc(nbytes(x.get('bytes') or 0))}</td>"
+                       f'<td><form method=post action="/backup/restore" class=inline><input type=hidden name=csrf value="{csrf}">'
+                       f'<input type=hidden name=name value="{esc(name)}"><input type=hidden name=snapshot value="{esc(x["id"])}">'
+                       f'<label class=inline><input type=checkbox name=confirm value=yes> replace this hub with it</label> '
+                       f'<button>Restore</button></form></td></tr>'
                        for x in snaps.get("snapshots", []))
-        return (f"<h2>Snapshots of {esc(name)}</h2><p class=muted>Listed {esc(since(snaps.get('at', 0)))}.</p>"
-                f"<table><tr><th>Snapshot</th><th>Taken (UTC)</th><th>Hub</th><th>Files</th><th>Size</th></tr>{rows}</table>")
+        return (f"<h2>Snapshots of {esc(name)}</h2><p class=muted>Listed {esc(since(snaps.get('at', 0)))}. "
+                "Restoring replaces this hub's mail, settings, passwords and desktop with the snapshot's "
+                "(a snapshot of the hub as it is is taken first), then puts the hub on hold until you resume it. "
+                "The admin pages stop for a minute or two; then sign in as an admin of the restored hub.</p>"
+                f"<table><tr><th>Snapshot</th><th>Taken (UTC)</th><th>Hub</th><th>Files</th><th>Size</th><th></th></tr>{rows}</table>")
 
-    def backup_forms(self, csrf):
+    def backup_forms(self, csrf, purpose="backup"):
         pw = ("<label><span>Backup password</span><input type=password name=password autocomplete=new-password "
               "minlength=12></label><label><span>Again</span><input type=password name=password2 "
               "autocomplete=new-password></label><label><span></span><span><input type=checkbox name=generate "
               "value=yes> make one for me (shown once)</span></label>")
-        out = ["<h2>Add a destination</h2>",
-               "<p>Each destination is a restic repository, encrypted with its own password. Keep the password "
-               "somewhere outside the hub too: it is needed to restore on a new machine.</p>",
+        hidden = '<input type=hidden name=purpose value=restore>' if purpose == "restore" else ""
+        if purpose == "restore":
+            pw = ("<label><span>Backup password</span><input type=password name=password autocomplete=off></label>"
+                  "<input type=hidden name=restore value=yes>")
+        out = ([] if purpose == "restore" else
+               ["<h2>Add a destination</h2>",
+                "<p>Each destination is a restic repository, encrypted with its own password. Keep the password "
+                "somewhere outside the hub too: it is needed to restore on a new machine.</p>"]) + ["",
                f"""<h3>Cloudflare R2, or another S3 service</h3>
-<form method=post action="/backup/add"><fieldset><input type=hidden name=csrf value="{csrf}"><input type=hidden name=kind value=s3>
+<form method=post action="/backup/add"><fieldset><input type=hidden name=csrf value="{csrf}">{hidden}<input type=hidden name=kind value=s3>
 <label><span>Name</span><input type=text name=name value="r2" pattern="[a-z0-9][a-z0-9-]{{0,31}}"></label>
 <label><span>Endpoint</span><input type=url name=url placeholder="https://ACCOUNT-ID.r2.cloudflarestorage.com"></label>
 <label><span>Bucket</span><input type=text name=bucket placeholder="pod-mail-backup"></label>
@@ -3201,18 +3256,18 @@ each account is added with its own password here, which the fetcher keeps.</p>
 <label><span>Access key ID</span><input type=text name=key_id autocomplete=off></label>
 <label><span>Secret access key</span><input type=password name=secret autocomplete=off></label>
 <label><span>CA certificate</span><textarea name=ca rows=2 placeholder="only for a private S3 server whose certificate is signed by a CA of its own"></textarea></label>
-{pw}<button>Save and check</button></fieldset></form>
+{pw}<button>{"List its snapshots" if purpose == "restore" else "Save and check"}</button></fieldset></form>
 <p class=muted>For R2: in Cloudflare's dashboard, R2 → Create bucket, then Manage API tokens → Create API token with
 <i>Object Read &amp; Write</i> on that bucket; it shows the access key ID, the secret and the endpoint.</p>"""]
         allowed = [d for d in os.environ.get("MAILHUB_BACKUP_DIRS", "").split(":") if d]
         if allowed:
             opts = "".join(f"<option>{esc(d)}</option>" for d in allowed)
             out.append(f"""<h3>A directory on the hub's machine</h3>
-<form method=post action="/backup/add"><fieldset><input type=hidden name=csrf value="{csrf}"><input type=hidden name=kind value=local>
+<form method=post action="/backup/add"><fieldset><input type=hidden name=csrf value="{csrf}">{hidden}<input type=hidden name=kind value=local>
 <label><span>Name</span><input type=text name=name value="disk" pattern="[a-z0-9][a-z0-9-]{{0,31}}"></label>
 <label><span>In</span><select name=dir>{opts}</select></label>
 <label><span>Directory</span><input type=text name=sub value="pod-mail" pattern="[a-z0-9][a-z0-9-]{{0,31}}"></label>
-{pw}<button>Save and check</button></fieldset></form>
+{pw}<button>{"List its snapshots" if purpose == "restore" else "Save and check"}</button></fieldset></form>
 <p class=muted>The directories offered are those <code>MAILHUB_BACKUP_DIRS</code> names (to <code>deploy/install.sh</code>):
 a disk or a network share, best not the disk the hub is on.</p>""")
         else:
@@ -3223,19 +3278,75 @@ a disk or a network share, best not the disk the hub is on.</p>""")
     def backup_add(self, f, sess):
         site = self.app.site
         try:
-            gen = f.get("generate") == "yes"
+            restore = f.get("purpose") == "restore"
+            gen = f.get("generate") == "yes" and not restore
             pw = secrets.token_urlsafe(24) if gen else f.get("password", "")
-            if not gen and pw != f.get("password2", ""):
+            if not gen and not restore and pw != f.get("password2", ""):
                 raise ValueError("the two passwords differ")
             if len(pw) < 12:
                 raise ValueError("the backup password needs at least 12 characters")
             d = site.save_backup_destination(f, pw)
         except (ValueError, OSError, tomllib.TOMLDecodeError) as e:
+            if f.get("purpose") == "restore":
+                return self.flash("/start", "err", str(e))
             return self.backup_page(sess, ("err", str(e)))
+        if restore:
+            self.backup_request("snapshots", d["name"])
+            log.info("backup destination %s (%s) added to restore from, by %s", d["name"], d["kind"], sess["user"])
+            return self.redirect("/backup?" + urllib.parse.urlencode({"show": d["name"]}))
         self.backup_request("verify", d["name"])
         log.info("backup destination %s (%s) saved by %s", d["name"], d["kind"], sess["user"])
         return self.backup_page(sess, ("ok", f"Saved {d['name']}; checking that it can be reached…"),
                                 shown_password=pw if gen else None)
+
+    def backup_restore(self, f, sess):
+        name, snap = f.get("name", ""), f.get("snapshot", "")
+        if name not in [d["name"] for d in self.app.site.backup_destinations()] \
+                or not re.fullmatch(r"[0-9a-f]{8,64}", snap):
+            return self.flash("/backup", "err", "no such snapshot")
+        if f.get("confirm") != "yes":
+            return self.redirect("/backup?" + urllib.parse.urlencode(
+                {"show": name, "k": "err", "m": "tick 'replace this hub with it' to restore"}))
+        self.backup_request("restore", name, snap)
+        log.info("restore of snapshot %s from %s asked for by %s", snap, name, sess["user"])
+        self.page("Restoring", f"<h1>Restoring</h1><p>Snapshot <code>{esc(snap)}</code> of {esc(name)} is being "
+                  "restored: first a snapshot of the hub as it is, then the hub stops, the snapshot is put in, and "
+                  "the hub starts again, on hold. These pages are away meanwhile (a minute or two, more for a lot of "
+                  "mail).</p><p>Then <a href=\"/login\">sign in</a> as an admin of the restored hub, check it, and "
+                  "press Resume.</p><meta http-equiv=refresh content=\"20;url=/login\">", sess, "/backup")
+
+    def hold_resume(self, sess):
+        if not self.app.site.hold():
+            return self.redirect("/users")
+        self.backup_request("resume")
+        log.info("resume asked for by %s", sess["user"])
+        return self.flash("/users", "ok", "Resuming: fetching, peer sync and the desktop start again in a few seconds.")
+
+    # --- the first page of a new hub
+    def start_page(self, sess):
+        csrf = esc(sess["csrf"])
+        body = f"""<h1>A new hub</h1><p>What is this hub to be?</p>
+<div class=card><h2>A new hub</h2><p>Start empty: add mail users and the outside accounts to fetch, and set up
+backups.</p><form method=post action="/start/new"><input type=hidden name=csrf value="{csrf}">
+<button>Start a new hub</button></form></div>
+<div class=card><h2>Restored from a backup</h2><p>This hub becomes the one that was backed up: its mail, users,
+accounts, passwords, filters, agent and desktop. Give the backup's destination and password (the password
+kept outside the old hub); its snapshots are listed, to choose one. The restored hub starts on hold: it
+fetches nothing and its desktop stays off until you resume it, so that it does not do what the old hub may
+still be doing.</p>{self.backup_forms(csrf, purpose="restore")}</div>
+<div class=card><h2>A mirror of another hub</h2><p>A standby copy of a hub that keeps running: it receives that
+hub's backups and restores each one, on hold, ready to take over (Promote). On the other hub,
+<b>Backup → Another hub</b> needs this hub's pairing code.</p>{self.mirror_start_html(csrf)}</div>
+<p class=muted><a href="/help/pod-mail-backup">Backups, restoring and mirrors</a></p>"""
+        self.page("A new hub", body, sess, "/start", self.msg_from_query())
+
+    def mirror_start_html(self, csrf):
+        return "<p class=muted>(This hub has no vault to receive backups yet.)</p>"
+
+    def start_new(self, sess):
+        self.app.site.mark_started()
+        log.info("new hub: started empty by %s", sess["user"])
+        return self.flash("/users", "ok", "A new hub. Add its mail users and accounts, then Backup.")
 
     def backup_action(self, action, f, sess):
         site = self.app.site

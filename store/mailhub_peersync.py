@@ -252,6 +252,8 @@ class PeerWorker(threading.Thread):
                 return
             with self.lock:
                 self.pending.discard(user)
+            if held():
+                continue
             try:
                 done = self.sync(user, why)
             except Exception:
@@ -265,6 +267,15 @@ class PeerWorker(threading.Thread):
                 self.next_try = time.monotonic() + self.backoff
                 log.info("peer %s: retrying in %ss", self.name_, self.backoff)
                 self.request(user, "retry")
+
+
+# a restored hub, or a standby, is on hold: it must not push its copy to
+# the peers until an admin has looked at it and resumed it
+HOLD = os.environ.get("MAILHUB_HOLD", "/etc/mailhub/hold")
+
+
+def held():
+    return os.path.exists(HOLD)
 
 
 def main(argv=None):
@@ -326,7 +337,17 @@ def main(argv=None):
     watch = float(cfg.get("watch_seconds", 2))
     interval = float(cfg.get("interval_seconds", 60))
     next_full = 0.0
+    was_held = False
     while not stop.is_set():
+        if held():
+            if not was_held:
+                log.info("the hub is on hold (%s): no syncs until an admin resumes it", HOLD)
+            was_held = True
+            stop.wait(watch)
+            continue
+        if was_held:
+            log.info("resumed: syncing again")
+            was_held, next_full = False, 0.0
         now = time.monotonic()
         if now >= next_full:
             for w in workers:

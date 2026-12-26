@@ -145,7 +145,8 @@ ok("ssh -p 12224 -L 8080:admin:8080 signin@127.0.0.1" in d, "the sign-in page sa
 
 # --- the trusted desktop
 s, loc, cookie, d = desk("/")
-ok(s == 303 and loc == "/users" and cookie.startswith("mhadmin="), "in the desktop: signed in at once (trust_desktop)")
+ok(s == 303 and loc in ("/users", "/start") and cookie.startswith("mhadmin="),
+   "in the desktop: signed in at once (trust_desktop)")
 s, loc, _, d = desk("/users", cookie)
 ok(s == 200 and "kc" in d and "Sign out" in d, "the desktop's session is the admin kc's")
 s, loc, cookie2, d = desk("/accounts")

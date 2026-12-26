@@ -1,13 +1,15 @@
 #!/bin/bash
 # pod-mail: the host's side of backups and restores. Installed by
-# deploy/install.sh as ~/.local/share/pod-mail/hubctl.sh (with hubctl.env
+# deploy/install.sh as ~/.local/share/pod-mail/NAME/hubctl.sh (with hubctl.env
 # beside it) and run by systemd user units:
 #   NAME-backup.timer -> hubctl.sh backup     the nightly backup
 #   NAME-ctl.path     -> hubctl.sh requests   what the admin service asks for
 #                        (files in ctl/requests/, checked by mailhub-backup)
 # The work is done in the mailhub-backup image, with the hub's volumes
 # mounted; this script only starts it, pauses the desktop while its home is
-# read, and (to restore) stops and starts the hub's services.
+# read, and (to restore) stops and starts the hub's services. While the hub
+# is on hold (SITE/hold: after a restore) the desktop is not started (its
+# unit's ExecCondition); "resume" lifts the hold and starts it.
 #
 #   hubctl.sh backup | requests | run ARGS...
 set -u
@@ -20,12 +22,15 @@ flock 9                  # one at a time: the timer, requests, a restore
 
 log() { echo "$(date '+%Y-%m-%d %H:%M:%S') hubctl: $*" | tee -a "$CTL/backup.log"; }
 
-# the mailhub-backup container, the volumes read-only (rw=1: read-write, to restore)
+# the mailhub-backup container, the volumes and the site directory read-only
+# (rw=1: read-write, to restore)
 run_backup() { # rw args...
   local rw=$1; shift
+  local site=:ro
+  [ "$rw" = 1 ] && site=
   local args=(--rm --name "$N-backup-run" --network "$N" --security-opt label=disable
               -e "MAILHUB_NAME=$N" -e "MAILHUB_BACKUP_DIRS=$BACKUP_DIRS" -e MAILHUB_STORE_HOST=store
-              -v "$SITE:/site:ro" -v "$N-secrets:/secrets:ro"
+              -v "$SITE:/site$site" -v "$N-secrets:/secrets:ro"
               -v "$CTL:/ctl" -v "$SHARE/cache:/cache")
   [ -e /etc/localtime ] && args+=(-v /etc/localtime:/etc/localtime:ro)   # (the log in the host's time)
   [ -f "$SHARE/manifest.json" ] && args+=(-v "$SHARE/manifest.json:/meta/manifest.json:ro")
@@ -38,7 +43,6 @@ run_backup() { # rw args...
     [ -n "$d" ] && [ -d "$d" ] && args+=(-v "$d:/local/$i")
     i=$((i + 1))
   done
-  [ -n "${RESTORE_SITE:-}" ] && args+=(-v "$RESTORE_SITE:/site-restore")
   podman run "${args[@]}" "$BIMG" "$@"
 }
 
@@ -77,6 +81,7 @@ do_requests() {
       backup) do_backup "$f";;
       snapshots|check|verify) run_backup 0 request "/ctl/requests/.work/${f##*/}";;
       restore) do_restore "$f";;
+      resume) do_resume;;
       *) log "request ${f##*/} refused: not valid";;
     esac
     rm -f "$f"
@@ -84,8 +89,29 @@ do_requests() {
 }
 
 do_restore() { # request file
-  log "restore: not available yet"
-  return 1
+  local w=/ctl/requests/.work/${1##*/} rc u
+  log "restore: first a snapshot of the hub as it is"
+  pause_desktop
+  run_backup 0 request-prepare "$w"
+  rc=$?
+  unpause_desktop
+  if [ $rc != 0 ]; then
+    log "restore not done: the snapshot of the hub as it is failed"
+    return 1
+  fi
+  log "restore: stopping the hub ($UNITS)"
+  systemctl --user stop $UNITS
+  run_backup 1 request "$w"
+  rc=$?
+  log "restore: starting the hub again$([ -e "$SITE/hold" ] && echo ', on hold')"
+  for u in $UNITS; do systemctl --user start "$u" || log "restore: $u did not start"; done
+  return $rc
+}
+
+do_resume() {
+  rm -f "$SITE/hold"
+  log "resumed: the hold is lifted"
+  case " $UNITS " in *" $N-desktop "*) systemctl --user start "$N-desktop" || log "the desktop did not start";; esac
 }
 
 case "${1:-}" in

@@ -513,12 +513,21 @@ def main():
             return False
         return True
 
-    if not cfg.get("account") and not args.once:
+    if os.path.exists(hold_path(args.config)):
+        # (a restored hub, or a standby: another hub may be fetching these accounts)
+        log.info("the hub is on hold (%s): no account is fetched until an admin resumes it",
+                 hold_path(args.config))
+        cfg = dict(cfg, account=[])
+    elif not cfg.get("account") and not args.once:
         log.info("no accounts yet; waiting for %s or %s", args.config, accounts_dir(args.config, cfg))
     sys.exit(Hub(cfg, once=args.once).run(changed))
 
 
 RELOAD_SECONDS = 3
+
+
+def hold_path(path):
+    return os.path.join(os.path.dirname(path) or ".", "hold")
 
 
 def accounts_dir(path, cfg):
@@ -558,6 +567,7 @@ def config_signature(path, cfg):
         pass
     files += [a.get("password_file", "") for a in (cfg or {}).get("account", [])]
     files.append(os.path.join(os.path.dirname(path) or ".", "google.toml"))
+    files.append(hold_path(path))
     sig = []
     for p in files:
         try:

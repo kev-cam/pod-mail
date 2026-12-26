@@ -15,9 +15,10 @@ Run by deploy/hubctl.sh in the mailhub-backup image, with
     mailhub-backup snapshots DEST         list a destination's snapshots (into /ctl)
     mailhub-backup check DEST [--full]    verify a repository (a part of the data, or all of it)
     mailhub-backup verify DEST            reach the repository, making it if it is new
-    mailhub-backup restore DEST SNAP      restore a snapshot into /vol and /site-restore
+    mailhub-backup restore DEST SNAP      restore a snapshot into /vol and /site (both read-write)
     mailhub-backup request FILE           carry out one request from the admin service
     mailhub-backup request-action FILE    print what a request asks for (for hubctl), or "invalid"
+    mailhub-backup request-prepare FILE   before a restore: a snapshot of the hub as it is
     mailhub-backup notify                 tell the admins (LMTP) about stale or failing backups
 
 Passwords are read from files and passed to restic as files or in its
@@ -219,7 +220,7 @@ def volumes():
     return sorted(v for v in os.listdir(VOL) if os.path.isdir(os.path.join(VOL, v))) if os.path.isdir(VOL) else []
 
 
-def backup(names=None):
+def backup(names=None, tags=(), forget=True):
     dests = destinations()
     todo = [n for n in (names or dests) if n in dests and (names or dests[n].get("enabled", True))]
     if not todo:
@@ -237,7 +238,8 @@ def backup(names=None):
         try:
             repo = Repo(n, dests[n])
             repo.ensure()
-            r = repo.run("backup", "--json", "--host", HUB, "--tag", f"hub={HUB}", *exclude, *paths)
+            tagargs = ["--tag", f"hub={HUB}"] + [x for t in tags for x in ("--tag", t)]
+            r = repo.run("backup", "--json", "--host", HUB, *tagargs, *exclude, *paths)
             summary = {}
             for line in r.stdout.splitlines():
                 try:
@@ -246,7 +248,8 @@ def backup(names=None):
                     continue
                 if j.get("message_type") == "summary":
                     summary = j
-            repo.run("forget", "--host", HUB, *KEEP, "--prune")
+            if forget:
+                repo.run("forget", "--host", HUB, "--group-by", "host,tags", *KEEP, "--prune")
             st = status()["destinations"].get(n, {})
             checked = st.get("last_check_ok", 0)
             set_status(n, running="", last_ok=now(), last_error="", last_error_at=0,
@@ -311,9 +314,44 @@ def verify(name):
         return 1
 
 
+HOLD = os.path.join(SITE, "hold")
+# work the desktop would carry out, which the old hub may have done since
+QUEUES = ["send", "send/active", "agent/queue", "expand/queue", "act/queue"]
+
+
+def toml_str(v):
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, int):
+        return str(v)
+    return json.dumps(str(v))
+
+
+def write_backup_toml(path, ds):
+    keys = ("name", "kind", "enabled", "url", "bucket", "prefix", "region", "dir", "sub", "host", "port", "user", "mode")
+    text = "# pod-mail backup destinations (written by mailhub-admin: Backup); their passwords\n" \
+           "# and keys are in the secrets volume\n"
+    for d in ds:
+        text += "\n[[destination]]\n" + "".join(f"{k} = {toml_str(d[k])}\n" for k in keys if k in d)
+    write_atomic(path, text)
+
+
+def copy_tree(src, dst):
+    os.makedirs(dst, exist_ok=True)
+    subprocess.run(["cp", "-a", f"{src}/.", dst], check=True)
+
+
+def empty_dir(d):
+    subprocess.run(["find", d, "-mindepth", "1", "-delete"], check=True)
+
+
 def restore(name, snap):
-    """the snapshot into the volumes mounted read-write at /vol (emptied first)
-    and the site directory into /site-restore (hubctl puts it in place)"""
+    """the snapshot into the volumes (mounted read-write at /vol) and the site
+    directory (read-write at /site). The site as it was is kept in
+    /ctl/before-restore-TIME/; this machine's own desktop keys and the
+    backup destinations the snapshot does not have are kept; the work queued
+    for the desktop is set aside; the hub is put on hold (SITE/hold) until
+    an admin resumes it."""
     d = destinations().get(name)
     if not d:
         raise ValueError(f"no destination {name}")
@@ -321,30 +359,107 @@ def restore(name, snap):
         raise ValueError("not a snapshot id")
     repo = Repo(name, d)
     stage = "/restore-stage"
+    if os.path.isdir(stage):
+        empty_dir(stage)
     os.makedirs(stage, exist_ok=True)
+    set_status(name, running="restore", started=now())
     repo.run("restore", snap, "--target", stage)
     got = os.path.join(stage, "vol")
-    if not os.path.isdir(got):
-        raise RuntimeError("the snapshot has no volumes")
+    if not os.path.isdir(got) or not os.path.isdir(os.path.join(got, "mail")):
+        raise RuntimeError("the snapshot has no mail volume: not a hub's backup")
+    ts = time.strftime("%Y%m%d-%H%M%S")
+    keep = os.path.join(CTL, f"before-restore-{ts}")
+    # what this hub has that the snapshot should not take away
+    here_dests = destinations()
+    here_secrets = {}
+    for f in os.listdir(os.path.join(VOL, "secrets")) if os.path.isdir(os.path.join(VOL, "secrets")) else []:
+        if f.startswith("backup-"):
+            with open(os.path.join(VOL, "secrets", f), "rb") as fh:
+                here_secrets[f] = fh.read()
+    here_keys = []
+    try:
+        here_keys = open(os.path.join(SITE, "desktop-keys", "authorized_keys"), encoding="utf-8").read().splitlines()
+    except OSError:
+        pass
+    # the volumes
     for v in volumes():
         src = os.path.join(got, v)
         if not os.path.isdir(src):
             log(f"restore: the snapshot has no {v}; left as it is")
             continue
         dst = os.path.join(VOL, v)
-        subprocess.run(["find", dst, "-mindepth", "1", "-delete"], check=True)
-        subprocess.run(["cp", "-a", f"{src}/.", dst], check=True)
+        empty_dir(dst)
+        copy_tree(src, dst)
+    # the site directory: the one here kept aside, the snapshot's put in
     if os.path.isdir(os.path.join(stage, "site")):
-        subprocess.run(["cp", "-a", f"{stage}/site/.", "/site-restore"], check=True)
+        copy_tree(SITE, os.path.join(keep, "site"))
+        empty_dir(SITE)
+        copy_tree(os.path.join(stage, "site"), SITE)
+        # this machine's desktop keys still open the desktop
+        kp = os.path.join(SITE, "desktop-keys", "authorized_keys")
+        try:
+            have = open(kp, encoding="utf-8").read().splitlines()
+        except OSError:
+            have = []
+        add = [k for k in here_keys if k.strip() and not k.startswith("#") and k not in have]
+        if add:
+            os.makedirs(os.path.dirname(kp), exist_ok=True)
+            with open(kp, "a", encoding="utf-8") as fh:
+                fh.write("".join(k + "\n" for k in add))
+    # backup destinations here that the snapshot does not have
+    restored = destinations()
+    extra = [dd for n, dd in here_dests.items() if n not in restored]
+    if extra:
+        write_backup_toml(os.path.join(SITE, "backup.toml"), list(restored.values()) + extra)
+        for dd in extra:
+            for f, data in here_secrets.items():
+                if f.startswith(f"backup-{dd['name']}."):
+                    p = os.path.join(VOL, "secrets", f)
+                    with open(p, "wb") as fh:
+                        fh.write(data)
+                    os.chmod(p, 0o400)
+                    os.chown(p, 0, 0)
+    # the desktop's queued work, set aside
+    held_dir = os.path.join(VOL, "spool", "held", ts)
+    moved = 0
+    for q in QUEUES:
+        qd = os.path.join(VOL, "spool", q)
+        if not os.path.isdir(qd):
+            continue
+        for f in os.listdir(qd):
+            fp = os.path.join(qd, f)
+            if os.path.isfile(fp):
+                os.makedirs(os.path.join(held_dir, q), exist_ok=True)
+                os.replace(fp, os.path.join(held_dir, q, f))
+                moved += 1
+    man = {}
     if os.path.exists(os.path.join(stage, "meta", "manifest.json")):
-        subprocess.run(["cp", "-a", f"{stage}/meta/manifest.json", os.path.join(CTL, "restored-manifest.json")], check=True)
-    log(f"restored snapshot {snap} of {name}")
+        man = read_json(os.path.join(stage, "meta", "manifest.json"), {})
+        write_atomic(os.path.join(CTL, "restored-manifest.json"), json.dumps(man, indent=1))
+    write_atomic(HOLD, json.dumps({"reason": "restored", "at": now(), "destination": name, "snapshot": snap,
+                                   "from_hub": man.get("hub", ""), "from_host": man.get("host", ""),
+                                   "from_commit": man.get("pod_mail_commit", ""), "set_aside": moved,
+                                   "kept": os.path.basename(keep)}, indent=1))
+    empty_dir(stage)
+    set_status(name, running="", restored=now(), restored_snapshot=snap)
+    log(f"restored snapshot {snap} of {name}" + (f" (hub {man.get('hub')} on {man.get('host')})" if man else "")
+        + f"; {moved} queued jobs set aside; the hub is on hold; the site before is in {os.path.basename(keep)}")
     return 0
+
+
+def before_restore(name):
+    """a snapshot of the hub as it is, tagged before-restore, if it has any mail"""
+    mail = os.path.join(VOL, "mail")
+    if not os.path.isdir(mail) or not any(os.scandir(mail)):
+        log("before the restore: the hub has no mail; no snapshot of it")
+        return 0
+    log(f"before the restore: a snapshot of the hub as it is, to {name}")
+    return backup([name], tags=("before-restore",), forget=False)
 
 
 # --- requests from the admin service (files in /ctl/requests)
 
-ACTIONS = {"backup", "snapshots", "check", "verify", "restore"}
+ACTIONS = {"backup", "snapshots", "check", "verify", "restore", "resume"}
 
 
 def parse_request(path):
@@ -359,7 +474,7 @@ def parse_request(path):
     action, dest, snap = r.get("action"), r.get("destination", ""), r.get("snapshot", "")
     if action not in ACTIONS:
         return None
-    if action == "backup" and dest == "":
+    if (action == "backup" and dest == "") or action == "resume":
         return action, "", ""
     if not isinstance(dest, str) or dest not in destinations():
         return None
@@ -389,7 +504,14 @@ def request(path):
         return check(dest)
     if action == "verify":
         return verify(dest)
-    return restore(dest, snap)
+    if action == "resume":
+        return 0            # (hubctl lifts the hold and starts the desktop)
+    try:
+        return restore(dest, snap)
+    except Exception as e:      # noqa: BLE001
+        set_status(dest, running="", restore_error=str(e)[:500], restore_error_at=now())
+        log(f"restore of {snap} from {dest} FAILED: {e}")
+        return 1
 
 
 # --- telling the admins
@@ -464,6 +586,9 @@ def main(argv):
         return restore(*args)
     if cmd == "request" and len(args) == 1:
         return request(args[0])
+    if cmd == "request-prepare" and len(args) == 1:
+        r = parse_request(args[0])
+        return before_restore(r[1]) if r and r[0] == "restore" else 2
     if cmd == "request-action" and len(args) == 1:
         r = parse_request(args[0])
         print(r[0] if r else "invalid")

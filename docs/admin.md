@@ -81,6 +81,14 @@ directory read-write and a secrets volume that the fetcher mounts read-only.
   in, and the key is removed. `deploy/install.sh` prints the link, and the
   service logs it. The command line still works:
   `podman exec -it mailhub-admin mailhub-admin passwd NAME`.
+- A new hub's first page (`/start`, where its admin lands until the
+  choice is made) asks what the hub is to be: **a new hub** (empty: add
+  its users and accounts), **restored from a backup** (the destination and
+  its password, then a snapshot from the list; [backup.md](backup.md)), or
+  **a mirror of another hub**. A hub counts as new while it has no outside
+  accounts, no backup destinations and no mail users but its admins.
+- While the hub is on hold (after a restore), every page says so, with
+  **Resume**.
 - It is plain HTTP for now: keep it on 127.0.0.1 (the default) and use
   `ssh -L 10180:127.0.0.1:10180 <host>` until the HTTPS front door (step 3).
 

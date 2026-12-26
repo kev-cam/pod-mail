@@ -75,7 +75,52 @@ says so and the admins are mailed once a day, in their hub INBOX.
 
 ## Restoring
 
-(To come.)
+A snapshot can be restored in two places:
+
+- **On a running hub:** **Backup** → *Snapshots* → tick *replace this hub
+  with it* → **Restore**. Use it to go back to how the hub was.
+- **On a new machine** (the old one lost, or moving): install a hub
+  (`deploy/install.sh ~/mailhub-site --start`, [install.md](install.md)),
+  open the admin pages and sign in as `admin`, password `admin`. The first
+  page asks what the hub is to be: under **Restored from a backup**, give the
+  destination (the same R2 bucket, directory or hub) and its password, choose
+  a snapshot from the list, and **Restore**.
+
+A restore:
+
+1. takes a snapshot of the hub as it is first (if it has any mail), marked
+   *before a restore* in the list, so that a restore can itself be undone
+   (restore that snapshot). These are kept apart from the daily backups:
+   they do not count as a day's backup, so none of those is pruned for
+   them;
+2. stops the hub's services;
+3. puts the snapshot's volumes and site directory in place of the hub's.
+   The site directory as it was is kept in
+   `~/.local/share/pod-mail/NAME/ctl/before-restore-TIME/`. This machine's
+   own desktop keys still open the desktop, and its backup destinations
+   that the snapshot does not have are kept;
+4. sets aside the work the snapshot had queued for the desktop (replies
+   to send, links to expand, actions on sites), in the spool's
+   `held/TIME/`: the old hub may have done it since;
+5. starts the hub again, **on hold**.
+
+The admin pages are away for a minute or two meanwhile; then sign in as an
+admin *of the restored hub* (its mail users and passwords are the old
+hub's).
+
+### On hold
+
+While a hub is on hold (the file `SITE/hold`), it fetches nothing from the
+outside accounts, peer sync is off, and the desktop is not started (so its
+Thunderbird and the agent neither fetch nor send); every admin page says so
+and why. Mail already in the hub can be read over IMAP. This is so that
+the restored hub does not do what the old one may still be doing: **stop
+the old hub before you resume this one.** Then check the hub and press
+**Resume**.
+
+The restored hub runs with the settings `deploy/install.sh` was given on
+this machine. Those of the old one are in the snapshot's manifest
+(`ctl/restored-manifest.json`), to install again with if wanted.
 
 ## Mirrors
 
