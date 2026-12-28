@@ -71,6 +71,16 @@ works as before and settles the request. Requests are kept in
 `/var/spool/mailhub/approvals/`. Answers are looked for in the INBOX of
 users with filters.
 
+## LinkedIn alerts
+
+With addresses in *Tell about LinkedIn connection requests, accepted
+invitations and messages by email* (Agent page), LinkedIn's mail about a
+person getting in touch is told to them as it comes: who, what LinkedIn's
+message says (without its links, which sign the reader in) and the page to
+open. Claude is not asked, and nothing is accepted or answered. People named
+in *except from* (the owner) and invitations to follow are not told, nor is
+old mail fetched as history. The filters take the message as before.
+
 ## Sending through Thunderbird
 
 (`desktop/tbsend.py`, `desktop/tbsend/`).

@@ -1608,6 +1608,72 @@ def approvals():
                            f"sent to {', '.join(n['to'])}")
 
 
+# ---------------------------------------------------------------- alerts
+# LinkedIn's mail about people (a request to connect, an invitation accepted,
+# a message) is told to the user's "alerts" addresses (admin UI: Agent) as it
+# comes, through Thunderbird. No Claude, and nothing is answered or accepted;
+# the filters take the message as before. Not told: people named in
+# "alerts_skip" (the owner), invitations to follow, and old mail.
+
+ALERT_MARK = "alert"
+
+
+def linkedin_news(msg):
+    """(kind, page to open) when LinkedIn's message is about a person getting in touch, else None."""
+    frm = [a.lower() for _, a in msg.addresses("From") if "@" in a]
+    if len(frm) != 1 or not re.search(r"[@.]linkedin\.com$", frm[0]):
+        return None
+    if re.search(r"\bdmarc=fail\b", msg.header("Authentication-Results"), re.I):
+        return None
+    local, s = frm[0].split("@")[0], one_line(msg.subject or "", 300)
+    if re.search(r"\binvited you to follow\b", s, re.I):
+        return None
+    if re.search(r"\baccepted your invitation\b", s, re.I):
+        return "invitation accepted", "https://www.linkedin.com/mynetwork/invite-connect/connections/"
+    if local.startswith("messaging-digest") or local.endswith("hit-reply") \
+            or re.search(r"\b(just messaged you|sent you a (new )?message)\b", s, re.I):
+        return "message", "https://www.linkedin.com/messaging/"
+    if local == "invitations" or re.search(r"\bnew invitations?\b|\bwants? to connect\b", s, re.I):
+        return "connection request", "https://www.linkedin.com/mynetwork/invitation-manager/received/"
+    return None
+
+
+def alert_text(msg):
+    """What LinkedIn's message says, without its links (they sign the reader in) and its footer."""
+    t = re.split(r"(?m)^\s*-{10,}\s*$|This email was intended for", msg.body, maxsplit=1)[0]
+    t = re.sub(r"https?://\S+", "", t)
+    lines = [" ".join(x.split()) for x in t.splitlines()]
+    return "\n".join(x for x in lines if x)[:1500]
+
+
+def alert_step(user, uid, msg):
+    """Tell the user's alert addresses about a LinkedIn message: the line for the log, or None."""
+    cfg = agent_config(user)
+    if not cfg or not cfg.get("alerts") or msg.header("X-Mailhub-Backfill").strip().lower() == "yes":
+        return None
+    news = linkedin_news(msg)
+    if not news:
+        return None
+    kind, page = news
+    name = next((n for n, _ in msg.addresses("From")), "") or ""
+    who = re.sub(r"\s+via LinkedIn$", "", decode(name)).strip()
+    if who.lower() in {str(x).strip().lower() for x in cfg.get("alerts_skip") or []}:
+        return None
+    subject = one_line(msg.subject or "", 200)
+    who = "" if who.lower() == "linkedin" else who
+    text = alert_text(msg)
+    body = (f"LinkedIn, for {user}: {kind}" + (f" from {who}" if who else "") + f"\n{subject}\n\n"
+            + (text + "\n\n" if text else "") + f"Open: {page}\n\n"
+            "Nothing was accepted or answered. (Sent by the mail hub; the addresses are on its Agent page.)\n")
+    sid = f"{user}-{ALERT_MARK}-{uid}-{int(time.time())}"
+    rec = {"id": sid, "user": user, "to": list(cfg["alerts"]), "kind": "alert", "created": now_iso(),
+           "subject": f"LinkedIn {kind}: {who + ': ' if who else ''}{subject}", "body": body}
+    if cfg.get("approval_from"):
+        rec["from"] = cfg["approval_from"]
+    write_json(spool("send", f"{sid}.json"), rec)
+    return f"uid {uid} {one_line(subject)!r}: LinkedIn {kind}: told {', '.join(cfg['alerts'])}"
+
+
 def notice_of(msg):
     m = TOKEN_RE.search(msg.subject or "")
     if m:
@@ -2191,6 +2257,13 @@ def process_user(user, rules):
                     continue
                 key = message_key(msg, st, uid)
                 p = plan(filters, msg, st["hits"].get(key, ()))
+                try:
+                    line = alert_step(user, uid, msg)
+                except (OSError, ValueError, TypeError) as e:     # never in the filters' way
+                    line = f"uid {uid}: alert: error: {e}"
+                if line:
+                    log(f"{user}: {line}")
+                    write_status(user, line)
                 if p:
                     line = act(user, uid, msg, p)
                     remember(st, key, p.keys)

@@ -48,7 +48,8 @@ condition="ALL"
 EOF
 cat > "$T/hub/agent/sg.json" <<'EOF'
 {"enabled": true, "instructions": "You answer for Sim Guru (test).", "addresses": ["sg@example.com"],
- "hourly_limit": 50, "model": "opus", "approvers": ["boss@example.com"], "timezone": "America/Los_Angeles"}
+ "hourly_limit": 50, "model": "opus", "approvers": ["boss@example.com"],
+ "alerts": ["boss@example.com"], "alerts_skip": ["Kevin Boss"], "timezone": "America/Los_Angeles"}
 EOF
 
 echo "== start"
@@ -189,6 +190,29 @@ deliver "Re: Reminder [mailhub #$t5]" "Boss <boss@example.com>" "yes"
 wait_for 30 logged "approval request #$t5: nothing waits any more; told them" \
   && [ -n "$(sx sh -c "grep -l 'Nothing from this request is waiting any more' /var/spool/mailhub/send/*.json")" ] \
   && ok "an answer to a settled request: the approver is told nothing waits" || bad "late answer: $(tail -3 "$T/hub/rules/sg.log")"
+
+# 9: LinkedIn's mail about people is told to the alert addresses
+alert() { sx sh -c "grep -l -- '\"subject\": \"LinkedIn $1' /var/spool/mailhub/send/*.json 2>/dev/null | head -1"; }
+has_alert() { [ -n "$(alert "$1")" ]; }
+L="List-Unsubscribe: <https://www.linkedin.com/u>"
+deliver "I want to connect" "Jean Test <invitations@linkedin.com>" "Hi Sim, join my network https://www.linkedin.com/comm/secret-login" "$L"
+deliver "Ed accepted your invitation, explore their network" "Ed Test via LinkedIn <invitations@linkedin.com>" "Hello" "$L"
+deliver "Ann just messaged you" "Ann Test via LinkedIn <messaging-digest-noreply@linkedin.com>" "Ann wrote" "$L"
+deliver "Kevin just messaged you" "Kevin Boss via LinkedIn <messaging-digest-noreply@linkedin.com>" "Kevin wrote" "$L"
+deliver "Vic invited you to follow them" "LinkedIn <invitations@linkedin.com>" "Vic" "$L"
+deliver "Zed wants to connect" "Zed <invitations@linkedin.com.evil.example>" "Zed" "$L"
+deliver "You have 2 new invitations" "LinkedIn <notifications-noreply@linkedin.com>" "View" "$L"
+wait_for 40 has_alert "connection request: You have 2 new invitations"
+has_alert "connection request: Jean Test: I want to connect" && has_alert "invitation accepted: Ed Test: " \
+  && has_alert "message: Ann Test: " && has_alert "connection request: You have 2 new" \
+  && ok "LinkedIn: a request, an accepted invitation, a message and new invitations are told" \
+  || bad "alerts: $(sx ls /var/spool/mailhub/send) $(tail -5 "$T/hub/rules/sg.log")"
+[ "$(sx sh -c "grep -l '\"kind\": \"alert\"' /var/spool/mailhub/send/*.json | wc -l")" = 4 ] \
+  && ok "(not the owner's message, an invitation to follow, or a look-alike domain)" || bad "wrong alerts: $(sx sh -c 'grep -h subject /var/spool/mailhub/send/*alert*')"
+a=$(sx cat "$(alert 'connection request: Jean')")
+printf '%s' "$a" | grep -q 'join my network' && ! printf '%s' "$a" | grep -q secret-login \
+  && ok "(with LinkedIn's words, without its sign-in links)" || bad "alert body: $a"
+logged "'I want to connect': Everything to the agent" && ok "(and the filters still take the message)" || bad "not filtered"
 
 [ $fail = 0 ] && echo "ALL PASS" || { echo "SOME FAILED"; podman logs $P-store 2>&1 | grep -i -e approv -e rules | tail -10; podman logs $P-desktop 2>&1 | grep agent | tail -10; }
 exit $fail

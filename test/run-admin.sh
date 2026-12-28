@@ -448,6 +448,11 @@ s, _, d = w.post("/agent/save", {"user": "sim", "enabled": "yes", "instructions"
                                  "model": "sonnet", "approvers": "boss@example.com", "timezone": "Mars/Olympus"})
 ok("not a time zone" in d and json.load(open(os.path.join(T, "hub", "agent", "sim.json"))).get("timezone") == "America/Los_Angeles",
    "a time zone that does not exist is refused")
+s, _, d = w.post("/agent/save", {"user": "sim", "enabled": "yes", "instructions": "x", "addresses": "", "hourly_limit": "5",
+                                 "model": "sonnet", "alerts": "Boss@Example.com", "alerts_skip": "Kevin  Boss, Ann Other"})
+cfg = json.load(open(os.path.join(T, "hub", "agent", "sim.json")))
+ok(cfg.get("alerts") == ["boss@example.com"] and cfg.get("alerts_skip") == ["Kevin Boss", "Ann Other"]
+   and 'value="Kevin Boss, Ann Other"' in w.req("GET", "/agent")[2], "LinkedIn alerts: the addresses and who to leave out are saved")
 s, _, d = w.post("/agent/save", {"user": "sim", "addresses": "not-an-address", "hourly_limit": "5", "model": "sonnet"})
 ok("not an address" in d and json.load(open(os.path.join(T, "hub", "agent", "sim.json")))["enabled"], "a bad address is refused")
 put("status/agent.json", {"signed_in": True, "auth": {"email": "owner@example.com", "subscriptionType": "max"},

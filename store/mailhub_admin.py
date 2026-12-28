@@ -2637,6 +2637,10 @@ America/Los_Angeles)</span><br>
 <span class=muted>Each thing waiting for approval is mailed to them; they answer in their own words (yes, no, post
 it at midnight, say this instead...), the agent reads the answer, does it, and tells them what was done. Without an
 answer it is sent again a day later.</span></p>
+<p>Tell about LinkedIn connection requests, accepted invitations and messages by email:
+<input name=alerts size=50 value="{esc(', '.join(cfg.get('alerts') or []))}"> <span class=muted>(addresses; empty:
+nobody)</span>, except from <input name=alerts_skip size=30 value="{esc(', '.join(cfg.get('alerts_skip') or []))}">
+<span class=muted>(people's names, with commas between)</span></p>
 <p><button>Save</button></p></form>
 <h3>The agent's rules</h3>{rtable}{log_html}'''
         expanding = expand_card()
@@ -2722,6 +2726,13 @@ desktop's Thunderbird, from the account the message came in on, and are filed in
                     raise ValueError(f"not an address: {a}")
             if len(approvers) > 10:
                 raise ValueError("at most 10 approvers")
+            alerts = [a.strip().lower() for a in re.split(r"[,\s]+", f.get("alerts", "")) if a.strip()]
+            for a in alerts:
+                if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", a):
+                    raise ValueError(f"not an address: {a}")
+            if len(alerts) > 10:
+                raise ValueError("at most 10 addresses for alerts")
+            skip = [" ".join(x.split()) for x in f.get("alerts_skip", "").split(",") if x.strip()][:50]
             tz = f.get("timezone", "").strip() or "UTC"
             try:
                 zoneinfo.ZoneInfo(tz)
@@ -2738,6 +2749,10 @@ desktop's Thunderbird, from the account the message came in on, and are filed in
                    "jobs": f.get("jobs") == "yes"}
             if sender:
                 cfg["approval_from"] = sender
+            if alerts:
+                cfg["alerts"] = alerts
+            if skip:
+                cfg["alerts_skip"] = skip
             self.app.site.save_agent_cfg(user, cfg)
         except (ValueError, OSError) as e:
             return self.flash("/agent", "err", str(e))
