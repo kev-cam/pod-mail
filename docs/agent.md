@@ -105,7 +105,9 @@ twice, as it only runs a new add-on from its second start.
 `mailhub-rules`). Notification mail that is little more than a link
 (LinkedIn's "X commented on your post"; Facebook's notifications: a
 friend suggestion is read from the person's profile, a comment or a tag
-from the post; never its security mail) is expanded: a filter tags it **Expand**, the store queues it in
+from the post; never its security mail; Nextdoor's digests, one neighbour's
+post cut short, read in full from the post's own page, with the replies when
+the browser is signed in to Nextdoor, and never its Like or Share links) is expanded: a filter tags it **Expand**, the store queues it in
 `/var/spool/mailhub/expand/`, and `mailhub-expand` in the desktop opens its
 links (the first few, one per page) in the desktop's browser
 (`mailhub-browser`: Chromium, a window of the Xpra session, with its own

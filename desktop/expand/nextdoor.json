@@ -1,0 +1,12 @@
+{
+ "label": "Nextdoor",
+ "from": "^reply@([a-z0-9-]+\\.)*email\\.nextdoor\\.com$",
+ "links": "^https://(www\\.)?nextdoor\\.com/p/[A-Za-z0-9_-]+$",
+ "clean": [["^https://(www\\.)?nextdoor\\.com/p/([A-Za-z0-9_-]+)/?([?#].*)?$", "https://nextdoor.com/p/\\2"]],
+ "signed_out": "nextdoor\\.com/(login|signup|register|choose_address|join)(/|\\?|$)",
+ "sign_in": "https://nextdoor.com/login/",
+ "images": "^https://([a-z0-9-]+\\.)*(nextdoor\\.com|nextdoor-cdn\\.com|ndcdn\\.com)/",
+ "max_images": 4,
+ "max_links": 1,
+ "min_text": 40
+}

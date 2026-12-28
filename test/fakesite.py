@@ -38,7 +38,8 @@ def png(w, h, rgb):
 # the pictures on the made-up profile and post: a face, a photo, a post's photo, an icon (too small to keep),
 # and one that moves elsewhere (never followed)
 IMAGES = {"face.png": png(168, 168, (200, 120, 90)), "photo1.png": png(200, 150, (60, 140, 200)),
-          "post77.png": png(300, 200, (90, 180, 90)), "icon.png": png(16, 16, (0, 0, 0))}
+          "post77.png": png(300, 200, (90, 180, 90)), "icon.png": png(16, 16, (0, 0, 0)),
+          "hood1.png": png(320, 240, (180, 150, 60))}
 
 
 def posted(where):
@@ -113,6 +114,27 @@ class H(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(IMAGES[name])
             return
+        if path.startswith("/like_post/") or path.startswith("/share_post/"):
+            # as Nextdoor: a digest's Like and Share links act; they must never be opened
+            open(os.path.join(FAKE, "liked"), "w").close()
+            self.send_response(302)
+            self.send_header("Location", "/home")
+            self.end_headers()
+            return
+        if path == "/p/Hd7Kq2":
+            # as Nextdoor: the post's own page (signed in: the replies under it)
+            return self.page('<nav aria-label="Breadcrumb"><ol><li>United States</li><li>Hood City</li>'
+                             '<li>Lost cat on Elm Street</li></ol></nav><div><div><div><div role="img" aria-label="Avatar'
+                             ' for Dana B.">D</div><span class="Text_detailTitle__1c">Dana B.</span><div>2 hr ago</div>'
+                             '<span>·</span><span>Hood City, CA</span></div><span class="Text_body__1cj4">Lost cat on'
+                             ' Elm Street. Our grey tabby Milo slipped out last night near Elm and 5th; he is shy but'
+                             ' friendly. Please call if you see him.</span><picture><img src="/img/hood1.png?x_size=10"'
+                             ' alt="Our cat"></picture><a href="/like_post/1/"><div role="img" aria-label="Avatar for'
+                             ' like2"><img src="/img/icon.png"></div><span>12</span></a></div><div class="replies"><div>'
+                             '<div role="img" aria-label="Avatar for Lee N.">L</div><span>Lee N.</span><span'
+                             ' class="Text_body__1cj4">I saw a grey cat near the park this morning.</span></div></div>'
+                             '</div><footer><span class="Text_body__1cj4">© Hood 2026</span></footer>',
+                             "Lost cat on Elm Street | Hood")
         if path == "/pat.poster/posts/77":
             return self.page('<div role="main"><div role="article" aria-label="Post"><h3><a href="/pat.poster">Pat Poster</a>'
                              '</h3><div data-ad-preview="message">Our team won the regional final, thanks to everyone'

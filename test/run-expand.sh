@@ -12,7 +12,9 @@
 # and, approved, is posted by the desktop's browser. Everything is removed
 # afterwards (KEEP=1 leaves it running). A friend suggestion whose links all
 # go through one redirect (as Facebook's) is expanded from its "View profile"
-# link, with the built-in Facebook script, to the person's own page.
+# link, with the built-in Facebook script, to the person's own page. A
+# digest of a neighbour's post (as Nextdoor's) is expanded from the post's own
+# page, with the built-in Nextdoor script; its Like link is never opened.
 set -u
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 NET=mailhub-expand
@@ -62,6 +64,12 @@ type="17"
 action="AddTag"
 actionValue="expand"
 condition="AND (from,contains,friends.test)"
+name="Hood: expand"
+enabled="yes"
+type="17"
+action="AddTag"
+actionValue="expand"
+condition="AND (from,contains,email.hood.test)"
 name="Chat: agent"
 enabled="yes"
 type="17"
@@ -110,6 +118,17 @@ d.update({"label": "Friends", "from": "^(suggest|notify)@friends\\.test$", "link
 json.dump(d, open(sys.argv[2], "w"))
 PY
 cp "$HERE/desktop/expand/facebook.js" "$T/fake/sites/friends.js"
+# the built-in Nextdoor site, pointed at the made-up site
+python3 - "$HERE/desktop/expand/nextdoor.json" "$T/fake/sites/hood.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+d.update({"label": "Hood", "from": "^reply@([a-z0-9-]+\\.)*email\\.hood\\.test$",
+          "links": "^http://127\\.0\\.0\\.1:8099/p/[A-Za-z0-9_-]+$",
+          "clean": [["^http://127\\.0\\.0\\.1:8099/p/([A-Za-z0-9_-]+)/?([?#].*)?$", "http://127.0.0.1:8099/p/\\1"]],
+          "signed_out": "/login", "images": "^http://127\\.0\\.0\\.1:8099/img/"})
+json.dump(d, open(sys.argv[2], "w"))
+PY
+cp "$HERE/desktop/expand/nextdoor.js" "$T/fake/sites/hood.js"
 cat > "$T/fake/sites/test.json" <<'EOF'
 {"label": "Social", "from": "@social\\.test$", "links": "^http://127\\.0\\.0\\.1:8099/post/",
  "signed_out": "/login", "sign_in": "http://127.0.0.1:8099/login", "max_links": 3, "min_text": 40}
@@ -344,6 +363,32 @@ echo "$b" | grep -q 'href="http://127.0.0.1:8099/pat.poster/posts/77"' && ok "(t
 [ "$(echo "$b" | grep -c '^\[image/png\] picture')" = 1 ] && echo "$b" | grep -q 'alt="The team"' \
   && ok "(and its photo)" || bad "post picture: $b"
 [ ! -e "$T/fake/confirmed" ] && ok "a link that acts (Confirm request) is never opened" || bad "the Confirm link was opened"
+# 9: a digest of a neighbour's post, cut short: the post's own page is read, its tracking left off
+sx python3 -c '
+import smtplib
+q = "?post=1&amp;utm_source=email&amp;ct=SECRETTOKEN&amp;ec=x"
+msg = ("From: \"Hood City Trending Posts\" <reply@ss.email.hood.test>\r\nTo: sg@example.com\r\nSubject: Lost cat on Elm Street\r\n"
+       "Message-ID: <h1@hood.test>\r\nDate: Mon, 21 Dec 2026 11:30:00 +0000\r\nMIME-Version: 1.0\r\n"
+       "Content-Type: text/html; charset=utf-8\r\n\r\n"
+       f"<a href=\"http://127.0.0.1:8099/like_post/1/{q}\">12</a> <a href=\"http://127.0.0.1:8099/share_post/Hd7Kq2{q}\"></a>"
+       f"<a href=\"http://127.0.0.1:8099/p/Hd7Kq2{q}\">Lost cat on Elm Street. Our grey tabby... See more</a>"
+       f"<a href=\"http://127.0.0.1:8099/p/Hd7Kq2{q}\">View post</a>\r\n")
+with smtplib.LMTP("127.0.0.1", 24) as c:
+    c.sendmail("a@x.com", ["sg"], msg)'
+hhas() { body_of "<h1@hood.test>" | grep -q -- "$1"; }
+wait_for 90 hhas "Please call if you see him" \
+  && ok "a neighbour's post, cut short in the digest, is read in full from its own page" \
+  || bad "hood: $(tail -3 "$T/hub/rules/sg.log") $(podman logs $P-desktop 2>&1 | grep -i expand | tail -3)"
+b=$(body_of "<h1@hood.test>")
+echo "$b" | grep -q "by Dana B." && echo "$b" | grep -q "2 hr ago · Hood City, CA · 12 reactions" \
+  && echo "$b" | grep -q "Lee N.: I saw a grey cat" && ! echo "$b" | grep -q "Hood 2026" \
+  && ok "(with who wrote it, when and where, its reactions and the reply; not the page's footer)" || bad "hood body: $b"
+# (the message as sent, attached under the expansion, keeps them)
+echo "$b" | grep -q 'href="http://127.0.0.1:8099/p/Hd7Kq2"' && ! echo "$b" | sed '/original\.eml/q' | grep -q "SECRETTOKEN" \
+  && ok "(the post is linked without the mail's tokens)" || bad "hood link: $b"
+[ "$(echo "$b" | grep -c '^\[image/png\] picture')" = 1 ] && echo "$b" | grep -q 'alt="Our cat"' \
+  && ok "(and its photo, not the reactions' icons)" || bad "hood picture: $b"
+[ ! -e "$T/fake/liked" ] && ok "the digest's Like and Share links are never opened" || bad "the Like link was opened"
 
 [ $fail = 0 ] && echo "ALL PASS" || { echo "SOME FAILED"; podman logs $P-store 2>&1 | grep -i expand | tail -10; podman logs $P-desktop 2>&1 | grep -i -e expand -e chrom | tail -15; }
 exit $fail
