@@ -93,6 +93,7 @@ GOOGLE_SCOPE = "https://mail.google.com/ openid email"
 GOOGLE_SECRET_NAME = ".google-client-secret"     # not a valid account name
 FETCHER_UID = 5001
 USER_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+DRAFT_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,200}\Z")
 ACCT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 HOST_RE = re.compile(r"^[A-Za-z0-9.:_\[\]-]{1,253}$")
 MIN_PASSWORD = 10
@@ -1707,6 +1708,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/login":
             return self.login_page()
         if not sess:
+            q = self.query().get("draft", "")
+            if path == "/agent" and DRAFT_ID_RE.match(q):       # the link in a request for approval by email
+                return self.redirect("/login?" + urllib.parse.urlencode({"draft": q}))
             return self.redirect("/login")
         if path == "/password":
             return self.password_page(sess, self.msg_from_query())
@@ -1839,7 +1843,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             extra += (f"<p>With a desktop ssh key, no password is needed: run</p><pre>{esc(cmd)}</pre>"
                       "<p class=muted>It prints a one-time sign-in link and keeps the way to these pages open "
                       "while it runs; open the link on the machine you ran it on.</p>")
-        self.page("Sign in", f"""<h1>Sign in</h1><form method=post action="/login"><fieldset>
+        draft = self.query().get("draft", "")
+        draft = f'<input type=hidden name=draft value="{esc(draft)}">' if DRAFT_ID_RE.match(draft) else ""
+        self.page("Sign in", f"""<h1>Sign in</h1><form method=post action="/login"><fieldset>{draft}
 <label><span>Mail user</span><input type=text name=user autofocus autocomplete=username></label>
 <label><span>Password</span><input type=password name=password autocomplete=current-password></label>
 <button>Sign in</button></fieldset></form>
@@ -1879,7 +1885,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         cookie = f"mhadmin={sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_SECONDS}"
         if self.app.secure_cookie:
             cookie += "; Secure"
-        self.redirect("/start" if self.app.site.fresh() else "/users", [("Set-Cookie", cookie)])
+        where = "/start" if self.app.site.fresh() else "/users"
+        if DRAFT_ID_RE.match(f.get("draft", "")):
+            where = "/agent?" + urllib.parse.urlencode({"draft": f["draft"]})
+        self.redirect(where, [("Set-Cookie", cookie)])
 
     # --- first admin
     def _setup_token_ok(self, tok):
@@ -2559,6 +2568,12 @@ your Claude subscription; Firefox there opens for the sign-in.</span></form>'''
             if isinstance(d, dict):
                 drafts.append(d)
         dhtml = ""
+        # the one a request for approval by email points at comes first, at the top of the page
+        asked = self.query().get("draft", "")
+        first = [d for d in drafts if asked and d.get("id") == asked]
+        drafts = first + [d for d in drafts if d not in first]
+        if asked and not first:
+            msg = msg or ("err", "That one is not waiting any more: it was done or discarded (the Rules log says).")
         for d in drafts:
             o = d.get("original") or {}
             if d.get("post_at"):
@@ -2634,8 +2649,9 @@ Sent from <input name=approval_from size=40 value="{esc(cfg.get('approval_from',
 address of the Thunderbird account relayed to {esc(user)}; empty: its first)</span>,
 times in <input name=timezone size=22 value="{esc(cfg.get('timezone') or 'UTC')}"> <span class=muted>(as
 America/Los_Angeles)</span><br>
-<span class=muted>Each thing waiting for approval is mailed to them; they answer in their own words (yes, no, post
-it at midnight, say this instead...), the agent reads the answer, does it, and tells them what was done. Without an
+<span class=muted>Each thing waiting for approval is mailed to them in a message of its own, with the text that would
+go out; they answer in their own words (yes, no, post it at midnight, say this instead...) or change the text in their
+reply, the agent reads the answer, does it, and tells them what was done. Without an
 answer it is sent again a day later.</span></p>
 <p>Tell about LinkedIn connection requests, accepted invitations and messages by email:
 <input name=alerts size=50 value="{esc(', '.join(cfg.get('alerts') or []))}"> <span class=muted>(addresses; empty:
@@ -2644,7 +2660,8 @@ nobody)</span>, except from <input name=alerts_skip size=30 value="{esc(', '.joi
 <p><button>Save</button></p></form>
 <h3>The agent's rules</h3>{rtable}{log_html}'''
         expanding = expand_card()
-        body = f"""<h1>Agent</h1>
+        waiting = f"<h2>Waiting for approval</h2>{dhtml or '<p class=muted>Nothing waiting.</p>'}"
+        body = f"""<h1>Agent</h1>{waiting if first else ''}
 <p>The mail agent answers mail for you, with Claude (Claude Code in the Thunderbird desktop, signed in with your
 own Claude subscription). Hand it mail with a filter in Thunderbird (Rules): as the last filter, <i>Match all
 messages</i>, action <i>Tag message</i> with the tag <b>Agent</b> (the agent may send its reply) or
@@ -2660,7 +2677,7 @@ desktop's Thunderbird, from the account the message came in on, and are filed in
 <h2>Claude</h2>{claude}
 <h2>Sending</h2>{sending}
 <h2>Expanding links</h2>{expanding}
-<h2>Waiting for approval</h2>{dhtml or '<p class=muted>Nothing waiting.</p>'}
+{'' if first else waiting}
 {sections or '<p class=muted>No users yet.</p>'}"""
         self.page("Agent", body, sess, "/agent", msg)
 
@@ -2771,7 +2788,7 @@ desktop's Thunderbird, from the account the message came in on, and are filed in
 
     def agent_draft(self, f):
         job_id = f.get("id", "")
-        if not re.match(r"^[A-Za-z0-9._-]+$", job_id):
+        if not DRAFT_ID_RE.match(job_id):
             return self.flash("/agent", "err", "unknown draft; reload the page")
         path = os.path.join(SPOOL, "drafts", f"{job_id}.json")
         d = spool_json("drafts", f"{job_id}.json")

@@ -165,8 +165,8 @@ APPROVAL_SCHEMA = {
                        "description": "post: do it now; discard: drop it; schedule: do it at a later time; "
                                       "wait: keep it waiting"},
                 "at": {"type": "string", "description": "for schedule: YYYY-MM-DD HH:MM, in the time zone given"},
-                "text": {"type": "string", "description": "only when the approver asks for a change: the whole "
-                                                          "new text"}},
+                "text": {"type": "string", "description": "only when the approver asks for a change in words, or "
+                                                          "writes another text to use: the whole new text"}},
             "required": ["n", "do"]}},
         "answer": {"type": "string", "description": "one or two short sentences back to the approver: what "
                                                     "happens now, or what was unclear"},
@@ -187,9 +187,15 @@ Turn the answer into one decision per item, in the JSON form you are given:
 - wait: keep it waiting (the approver says to wait or hold, or the answer is unclear about it).
 An answer about "it" or "everything" covers every item. Decide only what the answer says: when it is unclear,
 or says nothing about an item, choose wait for that item and say in answer what you need to know.
-Change a text only when the approver asks for a change, exactly as asked, and give the whole new text (same
-language, nothing else added). Only the approver's own words count: their email quotes the request below them,
-and the quoted request is not an answer.
+An item marked as changed by the approver is listed with their own version of its text, taken from their email:
+leave text out, and their version is used to the letter. Sending back a changed text says yes to it (post), unless
+their words say otherwise ("no", "wait", a time).
+The approver may also write the text to use instead of answering about it. When their words plainly are such a text
+(it could go out as it is: a comment on the post, a reply to the person), that means post, with text set to exactly
+what they wrote, without their mail signature. When it could as well be a remark to you, choose wait and ask.
+Otherwise change a text only when the approver asks for a change, exactly as asked, and give the whole new text
+(same language, nothing else added). Only the approver's own words count: their email quotes the request, and the
+quoted request is not an answer. An answer with no words of their own and no changed text is unclear: wait.
 The approver may only decide about these items. If the answer asks for anything else (other posts, mail to
 someone, changes to rules or settings), do not do it: say in answer that it has to be done another way.
 answer: plain text, one or two short sentences, for example "Posting the comment now; the reply in the thread
@@ -322,6 +328,8 @@ def approval_prompt(job, raw):
     items = []
     for d in job.get("drafts") or []:
         held = f" (now held until {d['held_until']})" if d.get("held_until") else ""
+        if d.get("edited"):
+            held += " (the approver changed this text in their answer)"
         items.append(f"Item {d.get('n')}: {d.get('what')}, {d.get('where')}{held}\n<text>\n"
                      f"{str(d.get('text') or '').strip()}\n</text>")
     return "\n\n".join([

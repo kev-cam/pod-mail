@@ -39,6 +39,9 @@
 #                          certificate for this host's name and that address.
 #   MAILHUB_ADMIN_PUBLISH  where the admin UI is published (default
 #                          127.0.0.1:10180; empty: no admin UI)
+#   MAILHUB_ADMIN_URL      the admin UI's address in the agent's requests for
+#                          approval by email, when people reach it another way
+#                          (a proxy, say) than MAILHUB_ADMIN_PUBLISH
 #   MAILHUB_DESKTOP_PUBLISH  where the Thunderbird desktop's ssh is published
 #                          (default 127.0.0.1:2222; empty: no desktop)
 #   MAILHUB_DESKTOP_SERVER the desktop's session: auto (the default: our
@@ -101,6 +104,10 @@ if [ -n "$IMAPS" ]; then
   case "$ia" in ""|0.0.0.0|::) ;; *:*|[0-9]*) TLS_SAN="$TLS_SAN,IP:$ia";; *) TLS_SAN="$TLS_SAN,DNS:$ia";; esac
 fi
 ADMIN=${MAILHUB_ADMIN_PUBLISH-127.0.0.1:10180}
+ADMIN_URL=${MAILHUB_ADMIN_URL:-}
+if [ -n "$ADMIN" ] && [ -z "$ADMIN_URL" ]; then
+  case "$ADMIN" in 0.0.0.0:*|\[::\]:*) ADMIN_URL=http://${FQDN:-$HOSTNAME_}:${ADMIN##*:};; *) ADMIN_URL=http://$ADMIN;; esac
+fi
 TAG=${MAILHUB_IMAGE_TAG:-latest}
 IMG=localhost/mailhub-store:$TAG
 FIMG=localhost/mailhub-fetch:$TAG
@@ -234,6 +241,9 @@ Volume=$N-spool.volume:/var/spool/mailhub
 ${IMAP:+PublishPort=$IMAP:143}
 ${IMAPS:+PublishPort=$IMAPS:993}
 ${TLS_SAN:+Environment=MAILHUB_TLS_SAN=$TLS_SAN}
+# for the requests for approval by email
+Environment=MAILHUB_HOST=$HOSTNAME_
+${ADMIN_URL:+Environment=MAILHUB_ADMIN_URL=$ADMIN_URL}
 $doveadm_secret
 
 [Service]
@@ -507,6 +517,7 @@ commit=$(git -C "$HERE" rev-parse HEAD 2>/dev/null || echo unknown)
   echo " \"tightvnc_ref\": $(jstr "$(sed -n 's/^ARG TIGHTVNC_REF=//p' "$HERE/desktop/Containerfile")"),"
   echo " \"hub\": $(jstr "$N"), \"host\": $(jstr "$HOSTNAME_"), \"installed\": $(jstr "$(date -u +%Y-%m-%dT%H:%M:%SZ)"),"
   echo " \"settings\": {\"MAILHUB_IMAP_PUBLISH\": $(jstr "$IMAP"), \"MAILHUB_IMAPS_PUBLISH\": $(jstr "$IMAPS"),"
+  echo "  \"MAILHUB_ADMIN_URL\": $(jstr "${MAILHUB_ADMIN_URL:-}"),"
   echo "  \"MAILHUB_ADMIN_PUBLISH\": $(jstr "$ADMIN"), \"MAILHUB_DESKTOP_PUBLISH\": $(jstr "$DESKTOP"),"
   echo "  \"MAILHUB_BACKUP_TIME\": $(jstr "$BACKUP_TIME"), \"MAILHUB_BACKUP_DIRS\": $(jstr "$BACKUP_DIRS"),"
   echo "  \"MAILHUB_VAULT_PUBLISH\": $(jstr "$VAULT_PUB")}"

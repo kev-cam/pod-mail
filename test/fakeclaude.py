@@ -47,7 +47,7 @@ if "The approver's answer:" in prompt:
     words = msg.split("\n\n", 1)[1].strip().lower()
     now = re.search(r"The current time: \w+ (\d{4}-\d\d-\d\d) (\d\d:\d\d)", prompt)
     midnight = (datetime.date.fromisoformat(now.group(1)) + datetime.timedelta(days=1)).isoformat() + " 00:00"
-    if words.startswith("yes"):
+    if words.startswith("yes") or ("the approver changed this text" in prompt and not words.startswith(("no", "wait"))):
         ds, ans = [{"n": i, "do": "post"} for i in items], "Doing it now."
     elif words.startswith("post it at midnight"):
         ds, ans = [{"n": i, "do": "schedule", "at": midnight} for i in items], "At midnight, then."

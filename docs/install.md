@@ -44,6 +44,9 @@ restored from a backup, or a mirror of another hub
   store makes a self-signed certificate for this host's name and that address.
 - `MAILHUB_ADMIN_PUBLISH`: where the admin interface is published (default
   `127.0.0.1:10180`; empty: no admin interface).
+- `MAILHUB_ADMIN_URL`: the admin interface's address in the agent's requests
+  for approval by email, when people reach it another way (a proxy, say) than
+  `MAILHUB_ADMIN_PUBLISH`.
 - `MAILHUB_DESKTOP_PUBLISH`: where the Thunderbird desktop's ssh is published
   (default `127.0.0.1:2222`; empty: no desktop).
 - `MAILHUB_DESKTOP_SERVER`: the desktop's session: `auto` (the default: our
@@ -51,7 +54,9 @@ restored from a backup, or a mirror of another hub
   or `xpra`.
 - `MAILHUB_VNC_GEOMETRY`: the TightVNC session's screen (default `2560x1440`).
 - `MAILHUB_XPRA_HOSTS`: more find-xpra `hosts.d` directories to list the
-  desktop in (it always goes in your own).
+  desktop in (it always goes in your own). Not needed where net-mgr runs on
+  this machine: it tracks the hub's containers (`net-show --containers`),
+  and find-xpra lists the desktop from there, on other machines too.
 - `MAILHUB_LOCAL_KEYS`: files to copy desktop keys from (default
   `~/.ssh/*.pub ~/.ssh/authorized_keys`; `none`: none).
 - `MAILHUB_EXPAND_BROWSER`: the DevTools port of a Chromium of yours, running
